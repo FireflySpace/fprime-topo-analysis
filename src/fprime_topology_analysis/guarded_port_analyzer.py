@@ -79,6 +79,15 @@ class FindingKind(Enum):
 
 
 @dataclass
+class EdgeWitness:
+    """One entry point whose chain produces a lock-order edge."""
+
+    entry: PortKey
+    witness: List[str] = field(default_factory=list)
+    threads: Set[str] = field(default_factory=set)
+
+
+@dataclass
 class LockEdge:
     """``holder`` is held while ``acquired`` is locked"""
 
@@ -89,10 +98,22 @@ class LockEdge:
     # Human readable hop-by-hop witness, e.g. "a.out -> b.gIn [guarded]"
     witness: List[str] = field(default_factory=list)
     threads: Set[str] = field(default_factory=set)
+    # Every entry that produces this ordering, keyed by str(entry), each with
+    # its own shortest witness and threads. Lets the report pick a witness
+    # driven by the thread that makes an ABBA cross-thread, not a coincidental
+    # shared one.
+    occurrences: Dict[str, EdgeWitness] = field(default_factory=dict)
 
     @property
     def key(self) -> Tuple[str, str]:
         return (self.holder, self.acquired)
+
+    def add_occurrence(self, entry: PortKey, witness: List[str], threads: Set[str]) -> None:
+        existing = self.occurrences.get(str(entry))
+        if existing is None or len(witness) < len(existing.witness):
+            self.occurrences[str(entry)] = EdgeWitness(
+                entry=entry, witness=list(witness), threads=set(threads)
+            )
 
 
 @dataclass
@@ -238,19 +259,21 @@ class GuardedPortAnalyzer:
             return
         existing = self.lock_edges.get((holder, acquired))
         if existing is None:
-            self.lock_edges[(holder, acquired)] = LockEdge(
+            existing = LockEdge(
                 holder=holder,
                 acquired=acquired,
                 entry=entry,
                 witness=list(path),
                 threads=set(threads),
             )
+            self.lock_edges[(holder, acquired)] = existing
         else:
             existing.threads |= threads
             # Keep the shortest witness; it is the easiest one to read
             if len(path) < len(existing.witness):
                 existing.witness = list(path)
                 existing.entry = entry
+        existing.add_occurrence(entry, path, threads)
 
     def _record_self_deadlock(
         self,
@@ -270,6 +293,7 @@ class GuardedPortAnalyzer:
             witness=list(path),
             threads=set(threads),
         )
+        edge.add_occurrence(entry, path, threads)
         detail = (
             f"{dest.instance} re-enters its own guarded mutex while it is already "
             f"held (lock stack: {' -> '.join(held)}). Os::Mutex is not recursive, "
@@ -281,6 +305,7 @@ class GuardedPortAnalyzer:
                 and existing.cycle == [dest.instance]
             ):
                 existing.edges[0].threads |= threads
+                existing.edges[0].add_occurrence(entry, path, threads)
                 return
         self.findings.append(
             Finding(
@@ -480,16 +505,56 @@ class GuardedPortAnalyzer:
             return origin[len(THREAD_ORIGIN_PREFIX) : -1]
         return origin
 
-    def _edge_call_chains(self, edge: LockEdge) -> Dict[str, List[str]]:
-        """Per real thread, the call chain from its origin down to ``edge.entry``."""
+    def _call_chains_for(self, entry: PortKey) -> Dict[str, List[str]]:
+        """Per real thread, the call chain from its origin down to ``entry``."""
         chains: Dict[str, List[str]] = {}
-        for thread in sorted(self.graph.threads_reaching(edge.entry)):
+        for thread in sorted(self.graph.threads_reaching(entry)):
             if not thread.startswith(THREAD_ORIGIN_PREFIX):
                 continue
-            path = self.graph.origin_call_path(thread, edge.entry)
+            path = self.graph.origin_call_path(thread, entry)
             if path:
                 chains[thread] = path
         return chains
+
+    def _witnesses_to_show(self, finding: "Finding") -> List[EdgeWitness]:
+        """The witness to display for each of a finding's edges.
+
+        For an ABBA, pick a pair of entries - one per edge - driven by two
+        distinct real threads, so the evidence shows the cross-thread
+        interleaving rather than a coincidental shared thread (the shortest
+        witness of two edges can be the same thread). Otherwise, and for every
+        other edge, use that edge's shortest witness.
+        """
+        def shortest(edge: LockEdge) -> EdgeWitness:
+            if edge.occurrences:
+                return min(edge.occurrences.values(), key=lambda o: len(o.witness))
+            return EdgeWitness(edge.entry, list(edge.witness), set(edge.threads))
+
+        chosen = [shortest(edge) for edge in finding.edges]
+        if finding.kind != FindingKind.ABBA or len(finding.edges) < 2:
+            return chosen
+
+        def real(threads: Set[str]) -> Set[str]:
+            return {t for t in threads if t.startswith(THREAD_ORIGIN_PREFIX)}
+
+        best: Optional[Tuple[int, int, int, EdgeWitness, EdgeWitness]] = None
+        for i, edge_i in enumerate(finding.edges):
+            for j, edge_j in enumerate(finding.edges):
+                if i == j:
+                    continue
+                for occ_i in edge_i.occurrences.values():
+                    reach_i = real(occ_i.threads)
+                    for occ_j in edge_j.occurrences.values():
+                        reach_j = real(occ_j.threads)
+                        if any(a != b for a in reach_i for b in reach_j):
+                            total = len(occ_i.witness) + len(occ_j.witness)
+                            if best is None or total < best[0]:
+                                best = (total, i, j, occ_i, occ_j)
+        if best is not None:
+            _, i, j, occ_i, occ_j = best
+            chosen[i] = occ_i
+            chosen[j] = occ_j
+        return chosen
 
     def format_report(self) -> str:
         lines: List[str] = []
@@ -546,13 +611,15 @@ class GuardedPortAnalyzer:
             lines.append("-" * 72)
             lines.append(f"  {finding.detail}")
             lines.append("")
-            for edge in finding.edges:
+            witnesses = self._witnesses_to_show(finding)
+            for edge, shown in zip(finding.edges, witnesses, strict=True):
                 lines.append(
                     f"  While holding {edge.holder}, locks {edge.acquired}:"
                 )
-                lines.append(f"    entry:   {edge.entry}")
-                # Only real <thread:...> origins interleave; <unknown> is latent,
-                # so summarize any non-thread tokens as a count.
+                lines.append(f"    entry:   {shown.entry}")
+                # Show every thread that reaches this edge (the union across all
+                # its entries); only real <thread:...> ones interleave, and
+                # <unknown> is latent, so summarize any non-thread token.
                 real = sorted(
                     t for t in edge.threads if t.startswith(THREAD_ORIGIN_PREFIX)
                 )
@@ -562,10 +629,10 @@ class GuardedPortAnalyzer:
                     threads_label += "  (+unknown)"
                 lines.append(f"    threads: {threads_label}")
                 if self.show_call_chains:
-                    for thread, path in self._edge_call_chains(edge).items():
+                    for thread, path in self._call_chains_for(shown.entry).items():
                         lines.append(f"    reached by {self._thread_label(thread)}:")
                         lines.extend(f"        {hop}" for hop in path)
-                lines.extend(f"      {hop}" for hop in edge.witness)
+                lines.extend(f"      {hop}" for hop in shown.witness)
                 lines.append("")
         return "\n".join(lines)
 
@@ -602,16 +669,20 @@ class GuardedPortAnalyzer:
                         {
                             "holder": edge.holder,
                             "acquired": edge.acquired,
-                            "entry": str(edge.entry),
+                            "entry": str(shown.entry),
                             "threads": sorted(edge.threads),
-                            "witness": edge.witness,
+                            "witness": shown.witness,
                             **(
-                                {"call_chains": self._edge_call_chains(edge)}
+                                {"call_chains": self._call_chains_for(shown.entry)}
                                 if self.show_call_chains
                                 else {}
                             ),
                         }
-                        for edge in finding.edges
+                        for edge, shown in zip(
+                            finding.edges,
+                            self._witnesses_to_show(finding),
+                            strict=True,
+                        )
                     ],
                 }
                 for finding in self.findings
