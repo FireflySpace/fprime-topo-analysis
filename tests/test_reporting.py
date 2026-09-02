@@ -75,6 +75,41 @@ def test_queue_report_explains_colors_and_shares_drain_count_rows():
     assert "<br" not in report
 
 
+def test_hide_cmds_drops_command_handler_producers():
+    producers = [
+        InboundProducer(
+            source="dataSrc.out", thread_kind="active", thread_priority=20
+        ),
+        InboundProducer(
+            source="cmdDisp.send",
+            thread_kind="active",
+            thread_priority=20,
+            emit_context="async command handler DO_THING",
+        ),
+    ]
+    row = QueueGroup(
+        destination="queue",
+        queue_size=10,
+        drain_thread_kind="active",
+        drain_thread_priority=10,
+        drain_drain_source=None,
+        drain_context="",
+        inbound_ports=[InboundAsyncPortGroup(producers=producers)],
+        inbound=[],
+        data_types=[],
+        total_production_hz=None,
+        consumer_rate_hz=None,
+        queue_fill_time_s=None,
+    )
+
+    shown = render_markdown([row], include_rates=False)
+    hidden = render_markdown([row], include_rates=False, hide_cmds=True)
+
+    assert "dataSrc.out" in shown and "cmdDisp.send" in shown
+    assert "dataSrc.out" in hidden
+    assert "cmdDisp.send" not in hidden
+
+
 def test_drop_port_filter_removes_groups_and_empty_queues():
     keep = InboundAsyncPortGroup(
         destination_port="keep",

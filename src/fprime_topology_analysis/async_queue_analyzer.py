@@ -234,6 +234,20 @@ CONTEXT_PREFIXES = (
 )
 
 
+# Emit-context markers for a producer whose emission comes from a command
+# handler (as opposed to a data input). --hide-cmds drops these rows.
+COMMAND_CONTEXT_MARKERS = (
+    "sync command handler ",
+    "async command handler ",
+    "command handler (kind unknown) ",
+)
+
+
+def _is_command_context(context: str) -> bool:
+    """Whether a producer emits from within a command handler."""
+    return any(marker in context for marker in COMMAND_CONTEXT_MARKERS)
+
+
 def _port_tail(tail: str) -> str:
     """Render a ``name:type`` tail the way it reads in a table: ``type name``"""
     if ":" in tail:
@@ -395,11 +409,16 @@ def _destination_cells(row: QueueGroup) -> Dict[str, str]:
 
 
 def _visible_producers(
-    row: QueueGroup, group: InboundAsyncPortGroup, hide_green_rows: bool
+    row: QueueGroup,
+    group: InboundAsyncPortGroup,
+    hide_green_rows: bool,
+    hide_cmds: bool = False,
 ) -> List[Tuple[InboundProducer, str]]:
     """Producers of one inbound port, each with its priority-relation emoji"""
     visible = []
     for producer in group.producers or [InboundProducer()]:
+        if hide_cmds and _is_command_context(producer.emit_context):
+            continue
         _severity, emoji = classify_priority_relation(
             producer.thread_kind,
             producer.thread_priority,
@@ -439,6 +458,7 @@ def render_markdown(
     split_destination_tables: bool = False,
     producer_verbose: bool = False,
     hide_green_rows: bool = False,
+    hide_cmds: bool = False,
 ) -> str:
     columns = [c for c in COLUMNS if include_rates or c not in RATE_COLUMNS]
     header = "| " + " | ".join(columns) + " |"
@@ -464,7 +484,7 @@ def render_markdown(
         groups = [
             (group, producers)
             for group in _sorted_groups(row)
-            if (producers := _visible_producers(row, group, hide_green_rows))
+            if (producers := _visible_producers(row, group, hide_green_rows, hide_cmds))
         ]
         if not groups:
             continue
@@ -1026,6 +1046,11 @@ def main() -> int:
         help="Hide async input ports whose queue-full behavior is drop",
     )
     parser.add_argument(
+        "--hide-cmds",
+        action="store_true",
+        help="Hide producers that emit from a command handler",
+    )
+    parser.add_argument(
         "--split-destination-tables",
         action="store_true",
         help="Render one table per destination queue",
@@ -1090,6 +1115,7 @@ def main() -> int:
             split_destination_tables=args.split_destination_tables,
             producer_verbose=args.producer_verbose,
             hide_green_rows=args.hide_green_rows,
+            hide_cmds=args.hide_cmds,
         ) + format_requeue_drops(drops)
 
     cli.write_or_print(rendered, args.output)
