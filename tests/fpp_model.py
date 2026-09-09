@@ -9,9 +9,6 @@ does: ``fpp-locate-defs`` to index every definition in the repository, then
 
 This exists so tests can wire real F' components into a topology and analyze it
 without standing up a full CMake build.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import os

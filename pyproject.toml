@@ -29,6 +29,8 @@ test = ["pytest>=7"]
 fprime-guarded-port-analyzer = "fprime_topology_analysis.guarded_port_analyzer:main"
 fprime-async-queue-analyzer = "fprime_topology_analysis.async_queue_analyzer:main"
 fprime-topology-checks = "fprime_topology_analysis.topology_checks:main"
+fprime-thread-reachability = "fprime_topology_analysis.thread_reachability:main"
+fprime-data-race-analyzer = "fprime_topology_analysis.data_race_analyzer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

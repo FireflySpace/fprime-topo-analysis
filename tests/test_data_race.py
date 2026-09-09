@@ -4,14 +4,22 @@ Regression tests for member data race detection
 The check answers "which threads reach this member, and does any of them write
 it without holding the component mutex". These tests pin the three ways an
 access pattern is safe, so the check does not drift into reporting them.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
-from fprime_topology_analysis.checks import DataRace, MemberAccess, Severity
+from fprime_topology_analysis.checks import (
+    DUAL_WRITER,
+    TORN_READ,
+    DataRace,
+    MemberAccess,
+    Severity,
+    _thread_list,
+)
 from fprime_topology_analysis.port_flow import PortFlowMap
-from fprime_topology_analysis.topology_graph import SyncKind, TopologyGraph
+from fprime_topology_analysis.topology_graph import (
+    UNKNOWN_THREAD,
+    SyncKind,
+    TopologyGraph,
+)
 
 
 def test_shared_reads_are_not_a_race():
@@ -61,9 +69,83 @@ def test_write_from_two_threads_is_a_race():
     assert finding is not None
     assert finding.severity == Severity.WARNING
     assert finding.subject == "inst.m_injectError"
-    # The evidence must name the threads, which is the question being answered
-    assert any("thread:driver" in line for line in finding.evidence)
-    assert any("thread:inst" in line for line in finding.evidence)
+    # The evidence names the threads (unwrapped), which is the question answered
+    assert finding.evidence[0] == "threads reaching this member: driver, inst"
+
+
+def test_command_registration_write_is_not_a_race():
+    """A Fw.CmdReg handler builds the dispatch table at startup, single-threaded,
+    so its write is excluded - only the runtime read of the (then stable) table
+    remains, which alone is not a race."""
+    from types import SimpleNamespace
+
+    from fprime_topology_analysis.checks import CMD_REG_TYPE
+
+    info = SimpleNamespace(
+        component_name="Svc.CommandDispatcher",
+        input_ports={
+            "compCmdReg": {SyncKind.GUARDED},
+            "seqCmdBuff": {SyncKind.SYNC},
+        },
+        port_types={"compCmdReg": CMD_REG_TYPE, "seqCmdBuff": "Fw.Com"},
+        flow_entries=lambda port, _kind: [port],
+    )
+    facets = {
+        ("compCmdReg", "fields_written"): ["C::m_entryTable"],
+        ("seqCmdBuff", "fields_read"): ["C::m_entryTable"],
+    }
+    graph = SimpleNamespace(
+        trampoline_entries=lambda _name: set(),
+        threads_reaching=lambda _port: {"<thread:x>"},
+        flow=SimpleNamespace(
+            facet=lambda _comp, entry, name: facets.get((entry, name), [])
+        ),
+    )
+
+    access = DataRace()._access_map(graph, "cmdDisp", info)
+
+    # The registration write is dropped; only the runtime read is recorded.
+    assert [a.writes for a in access["C::m_entryTable"]] == [False]
+    assert DataRace().classify("cmdDisp", "C::m_entryTable", access["C::m_entryTable"]) is None
+
+
+def test_evidence_caps_a_huge_thread_fan_in():
+    """A member reached by hundreds of threads (a command dispatcher's table)
+    must not dump every name; the count already conveys the fan-in."""
+    many = {f"<thread:t{i:03d}>" for i in range(50)}
+
+    line = _thread_list(many)
+
+    assert "<thread:" not in line  # the wrapper is stripped; they are all threads
+    assert "(+38 more)" in line  # 50 - 12 capped
+    assert line.count(", ") == 12  # 12 names shown (11 gaps + the "(+..." gap)
+    # A normal handful is listed in full, unwrapped.
+    assert _thread_list({"<thread:a>", "<thread:b>"}) == "a, b"
+
+
+def test_unattributed_caller_is_not_a_second_thread():
+    """<unknown> - an unconnected or unattributed caller - must not stand in for
+    a second thread; a member one real thread writes is not a race."""
+    accesses = [
+        MemberAccess("run", SyncKind.SYNC, frozenset({"<thread:x>"}), True),
+        MemberAccess("drv", SyncKind.SYNC, frozenset({UNKNOWN_THREAD}), True),
+    ]
+    assert DataRace().classify("inst", "C::m_v", accesses) is None
+
+
+def test_findings_are_tagged_dual_writer_or_torn_read():
+    """The triage kind: two unsynchronized writers can lose an update; a lone
+    (or guarded) writer with an unsynchronized reader can be read torn/stale."""
+    dual = [
+        MemberAccess("a", SyncKind.SYNC, frozenset({"<thread:x>"}), True),
+        MemberAccess("b", SyncKind.SYNC, frozenset({"<thread:y>"}), True),
+    ]
+    torn = [
+        MemberAccess("w", SyncKind.GUARDED, frozenset({"<thread:x>"}), True),
+        MemberAccess("r", SyncKind.SYNC, frozenset({"<thread:y>"}), False),
+    ]
+    assert DataRace().classify("i", "C::m", dual).category == DUAL_WRITER
+    assert DataRace().classify("i", "C::m", torn).category == TORN_READ
 
 
 def test_guarded_write_with_unguarded_read_is_informational():

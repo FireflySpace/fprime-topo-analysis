@@ -5,9 +5,6 @@ The topology alone allows a lock-order cycle, because wiring permits
 flowThing's guarded handler to call outX. The C++ shows that handler only ever
 calls outY. Together they prove there is no cycle - which neither half can
 establish on its own.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import pytest

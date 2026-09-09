@@ -4,9 +4,6 @@ Regression tests for the guarded port deadlock analyzer
 Covers both synthetic topologies, which pin down each dispatch rule in
 isolation, and topologies built from real F' components, which check that the
 analyzer reads the shipped models correctly.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 
@@ -99,13 +96,40 @@ def test_call_chains_trace_from_thread_origin_to_entry(graph_builder):
     # An unreached origin yields no path.
     assert analyzer.graph.origin_call_path("<unknown>", PortKey("T.a", "gIn")) is None
 
-    # The rendered report exposes the chain on the finding edges.
-    assert "reached by <thread:" in analyzer.format_report()
+    # The rendered report exposes the chain, with the <thread:...> wrapper
+    # stripped for legibility.
+    report = analyzer.format_report()
+    assert "reached by T.d" in report
+    assert "<thread:" not in report
 
 
 def test_call_chains_are_off_by_default(graph_builder):
     analyzer = analyze(graph_builder("synthetic_abba"))
     assert "reached by" not in analyzer.format_report()
+
+
+def test_spawned_task_thread_reaches_its_output_destinations(graph_builder):
+    """A thread a component spawns via Os::Task is a real thread reaching the
+    destinations of the output ports that task drives (a driver read loop, which
+    the FPP model cannot show)."""
+    from fprime_topology_analysis.port_flow import PortFlowMap
+    from fprime_topology_analysis.topology_graph import PortKey
+
+    # synthetic_clean wires d.out -> a.gIn; model Driver as spawning a read task
+    # that drives `out`, so that thread must reach the guarded a.gIn.
+    flow = PortFlowMap.permissive(
+        {
+            "components": {
+                "T::Driver": {
+                    "handlers": {},
+                    "tasks": [{"name": "readTask", "ports": ["out"]}],
+                }
+            }
+        }
+    )
+    graph = graph_builder("synthetic_clean", flow=flow)
+
+    assert "<thread:T.d:readTask>" in graph.threads_reaching(PortKey("T.a", "gIn"))
 
 
 def test_one_way_guarded_chain_is_clean(graph_builder):

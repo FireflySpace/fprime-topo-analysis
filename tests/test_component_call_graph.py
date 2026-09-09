@@ -5,9 +5,6 @@ The extractor answers the question the FPP model cannot: which output ports does
 a given handler actually invoke? These tests pin down transitive resolution
 through private helpers and through generated helpers, and the soundness
 fallback for calls libclang cannot resolve.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 from pathlib import Path
@@ -29,7 +26,7 @@ def handlers_of(flow_map, component):
 
 
 def test_extract_args_tolerates_gcc_only_warning_flags():
-    # A GCC compile database (e.g. monarch) carries -W flags clang rejects, and
+    # A GCC compile database carries -W flags clang rejects, and
     # -Werror would turn "unknown warning option" into a hard parse failure.
     extractor = CallGraphExtractor(
         Path("compile_commands.json"), system_includes=[], jobs=1
@@ -55,6 +52,20 @@ def test_extract_args_tolerates_gcc_only_warning_flags():
     assert "-Wno-stringop-overflow" in args
     assert args[-1] == "-Wno-unknown-warning-option"
     assert "g++" not in args and "-c" not in args and "Foo.cpp" not in args
+
+
+def test_spawned_os_task_resolves_ports_through_virtual_override(flow_map_builder):
+    """A driver spawns a read task in a mixin base (Os::Task), and its recv is
+    reachable only through the concrete component's sendBuffer/getBuffer
+    override - libclang sees only the abstract base at the call site."""
+    flow = flow_map_builder("DriverTask.cpp")
+
+    tasks = {
+        task["name"]: set(task["ports"])
+        for task in flow["components"]["RegTest::DriverTask"]["tasks"]
+    }
+    assert "recv" in tasks["readTask"]
+    assert "allocate" in tasks["readTask"]
 
 
 def test_detect_system_includes_prepends_clang_resource_dir(monkeypatch):
@@ -112,7 +123,7 @@ def test_parallel_parse_uses_at_most_one_worker_per_unit(monkeypatch, tmp_path):
     def fake_parallel_results(units, workers):
         selected_workers.append(workers)
         for _ in units:
-            yield _UnitResult({}, {}, 1, [], set(), 0, [], set(), set())
+            yield _UnitResult({}, {}, {}, 1, [], set(), 0, [], set(), set())
 
     monkeypatch.setattr(extractor, "_parallel_results", fake_parallel_results)
 
@@ -140,6 +151,7 @@ def test_flow_cache_reuses_unchanged_units_and_invalidates_dependencies(tmp_path
     result = _UnitResult(
         {method.key: method},
         {"Thing": "Demo.Thing"},
+        {},
         1,
         [],
         set(),
@@ -179,6 +191,7 @@ def test_unit_cache_reuses_missing_generated_header_until_it_appears(tmp_path):
     )
     args = ["-I", str(tmp_path)]
     result = _UnitResult(
+        {},
         {},
         {},
         0,
@@ -235,6 +248,58 @@ def test_handler_excludes_ports_it_never_calls(flow_map_builder):
 
     assert "betaOut" not in handlers["gIn"]["ports"]
     assert handlers["sIn"]["ports"] == ["betaOut"]
+
+
+def test_unconditional_ports_excludes_conditional_and_guarded(flow_map_builder):
+    """Only a top-level port call is unconditional; a branch or isConnected is not"""
+    flow_map = flow_map_builder("PortGuard.cpp")
+    handler = handlers_of(flow_map, "RegTest::PortGuard")["gIn"]
+
+    assert set(handler["ports"]) == {"alwaysOut", "maybeOut", "guardedOut"}
+    assert set(handler["unconditional_ports"]) == {"alwaysOut"}
+    assert set(handler["guarded_ports"]) == {"guardedOut"}
+
+
+def test_read_through_non_const_accessor_is_not_a_write(flow_map_builder):
+    """F''s const/non-const accessor overload: reading via a non-const getter is
+    a read, not a write. Only a discarded mutation or a chained mutator writes -
+    otherwise every getter looks like an unsynchronized writer and buries the
+    fact that the real (guarded) writer is the only one."""
+    handlers = handlers_of(flow_map_builder("FieldAccess.cpp"), "RegTest::FieldAccess")
+
+    def touches(field_list):
+        return any(member.endswith("::m_state") for member in field_list)
+
+    write = handlers["writeIn"]
+    read = handlers["readIn"]
+
+    # reset() and get_inner().set_value() mutate; the reader only navigates.
+    assert touches(write["fields_written"])
+    assert touches(read["fields_read"])
+    assert not touches(read["fields_written"])
+
+
+def test_self_synchronized_struct_member_is_not_a_race_field(flow_map_builder):
+    """A member whose type packages its own mutex - and any field of it - self-
+    synchronizes on access, so it is excluded like an atomic; an ordinary field
+    is still recorded."""
+    handlers = handlers_of(flow_map_builder("SelfSyncField.cpp"), "RegTest::SelfSync")
+    written = handlers["writeIn"]["fields_written"]
+
+    assert any(member.endswith("::m_plain") for member in written)
+    assert not any("m_guarded" in member or "value" in member for member in written)
+
+
+def test_internal_interface_dispatch_is_recorded(flow_map_builder):
+    """A sync handler that hands work to its own internal queued port
+    (<port>_internalInterfaceInvoke) records that dispatch, so the analyzer can
+    treat it as a trampoline onto the own thread instead of a second writer."""
+    handlers = handlers_of(flow_map_builder("Trampoline.cpp"), "RegTest::Trampoline")
+
+    assert handlers["cycleIn"]["internal_dispatches"] == ["cycleInInternal"]
+    # Both the sync and the queued path run the same body, so both reach out.
+    assert "out" in handlers["cycleIn"]["ports"]
+    assert "out" in handlers["cycleInInternal"]["ports"]
 
 
 def test_command_handlers_are_keyed_separately(flow_map_builder):

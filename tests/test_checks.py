@@ -4,9 +4,6 @@ Regression tests for the topology checks
 Each check is pinned against a purpose-built topology so its verdict is
 deterministic, plus a guard that the whole suite stays quiet on real F'
 components.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 
@@ -106,6 +103,43 @@ def test_unconnected_port_is_a_warning_not_a_claim(model_builder, flow_map_build
     )
 
     assert all(f.severity == Severity.WARNING for f in findings)
+
+
+def test_unconditional_unconnected_port_flags_only_the_guaranteed_call(
+    model_builder, flow_map_builder
+):
+    """Top-level call to an unconnected port is an ERROR; a branch/guard is not"""
+    flow = PortFlowMap.permissive(flow_map_builder("PortGuard.cpp"))
+    findings = findings_for(
+        model_builder("port_guard"), "unconditional-unconnected-port", flow
+    )
+
+    # alwaysOut runs on every path -> flagged; maybeOut (in an if) and guardedOut
+    # (isConnected-guarded) must not be, even though all three are unconnected.
+    assert len(findings) == 1
+    (finding,) = findings
+    assert finding.severity == Severity.ERROR
+    assert finding.subject == "RegTest.portGuard.gIn"
+    assert "alwaysOut" in finding.message
+    assert "maybeOut" not in finding.message
+    assert "guardedOut" not in finding.message
+
+
+def test_conditional_unconnected_port_is_only_the_reachability_warning(
+    model_builder, flow_map_builder
+):
+    """maybeOut is reachable but not guaranteed, so it is a warning, not an error"""
+    flow = PortFlowMap.permissive(flow_map_builder("PortGuard.cpp"))
+    findings = findings_for(
+        model_builder("port_guard"), "unconnected-port-invoked", flow
+    )
+
+    assert len(findings) == 1
+    (finding,) = findings
+    assert finding.severity == Severity.WARNING
+    # Both non-guarded ports are reachable; guardedOut is excluded by isConnected
+    assert "alwaysOut" in finding.message and "maybeOut" in finding.message
+    assert "guardedOut" not in finding.message
 
 
 def test_all_checks_run_without_error(model_builder):

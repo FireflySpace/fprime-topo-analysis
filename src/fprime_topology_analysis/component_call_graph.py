@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Component Call Graph Extractor - libclang Implementation
+Component Call Graph Extractor
 
 Extracts, for every F' component implementation, the set of output ports each
 input-port (or command) handler can actually invoke.
@@ -31,9 +31,6 @@ Soundness: a handler that makes a call libclang cannot resolve (a call through a
 function pointer or a delegate) is marked ``opaque``. Consumers must fall back to
 the conservative "may call any output port" assumption for opaque handlers
 rather than trusting a partial answer.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import glob
@@ -49,15 +46,16 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
-FLOW_FORMAT_VERSION = 1
-UNIT_CACHE_VERSION = 1
+# v2 adds per-component `tasks` (Os::Task threads a component spawns itself).
+FLOW_FORMAT_VERSION = 2
+UNIT_CACHE_VERSION = 2
 
 # Generated naming conventions used to recognize port invocations
 OUTPUT_PORT_MEMBER_RE = re.compile(r"^m_(?P<port>\w+)_OutputPort$")
@@ -67,6 +65,11 @@ OUTPUT_INVOKER_RE = re.compile(r"^(?P<port>\w+)_out$")
 IS_CONNECTED_RE = re.compile(r"^isConnected_(?P<port>\w+)_OutputPort$")
 # Generated event helpers, which name the severity they log at
 EVENT_HELPER_RE = re.compile(r"^log_(?P<severity>[A-Z_]+?)_(?P<event>\w+)$")
+# A handler that trampolines onto its own thread: it hands work to one of the
+# component's internal (queued) ports via <port>_internalInterfaceInvoke. The
+# sync handler and the internal handler then run the same body on different
+# threads by mode, never both - so their thread attribution must be collapsed.
+INTERNAL_INVOKER_RE = re.compile(r"^(?P<port>\w+)_internalInterfaceInvoke$")
 
 # Handler naming conventions used to recognize entry points. An internal port's
 # handler is generated as <port>_internalInterfaceHandler, not <port>_handler.
@@ -87,11 +90,24 @@ SYSTEM_INCLUDE_PROBES = (("g++", "c++"), ("clang++", "c++"), ("cc", "c"))
 # extraction, so they are counted separately from real failures.
 MISSING_AUTOCODE_RE = re.compile(r"'([\w/.-]*Ac\.hpp)' file not found")
 
-# A member of one of these types is a lock. A component that protects its own
-# state with an explicit mutex, rather than relying on guarded ports, is still
-# synchronized, and a race check that does not know this reports every such
-# member.
-LOCK_TYPE_MARKERS = ("Mutex", "ScopeLock", "Semaphore", "SpinLock")
+# A mutex/lock-typed member is synchronization, not a race field - any scope.
+LOCK_TYPE_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (r"(?i)mutex", r"(?i)scope_?lock", r"(?i)lock_?guard")
+)
+# Atomic, lock-free, condvar and semaphore members are self-synchronized - any
+# scope. The "<" on atomic keeps it off same-prefixed non-atomics (AtomicQueue).
+ATOMIC_TYPE_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"(?i)atomic<",
+        r"(?i)lock.?free",
+        r"(?i)cached.?latest",
+        r"(?i)condition_?variable",
+        r"(?i)semaphore",
+        r"pthread_cond_t",
+    )
+)
 
 # Assignment forms that make the left hand side a write
 ASSIGN_TOKEN = "="
@@ -128,8 +144,8 @@ def _clang_resource_include() -> Optional[str]:
 
     A GCC compilation database points -isystem at GCC's private compiler headers,
     whose intrinsics (xmmintrin.h, ...) use __builtin_ia32_* builtins that clang
-    does not implement - on monarch that produced ~9.7k parse errors. Searching
-    clang's resource headers first makes clang use its own compatible versions.
+    does not implement, so a GCC database can yield thousands of parse errors.
+    Searching clang's resource headers first uses its own compatible ones.
     """
     for binary in ("clang", "clang++"):
         try:
@@ -211,6 +227,9 @@ class MethodInfo:
     calls: Set[Tuple[str, str]] = field(default_factory=set)
     # Output port names invoked directly from this body
     ports: Set[str] = field(default_factory=set)
+    # Ports invoked unconditionally in this body (not inside an if/loop/switch/
+    # ternary/short-circuit/catch) - so they run on every call of this method.
+    unconditional_ports: Set[str] = field(default_factory=set)
     # Output ports this body tests with isConnected_<port>_OutputPort
     guarded_ports: Set[str] = field(default_factory=set)
     # Non-port member fields this body reads and writes. Recorded as
@@ -222,6 +241,12 @@ class MethodInfo:
     event_severities: Set[str] = field(default_factory=set)
     # Lock-typed members this body touches, i.e. explicit synchronization
     locks_touched: Set[str] = field(default_factory=set)
+    # (class, method) routines this body hands to Os::Task - each is a thread
+    # the component spawns itself, invisible to the FPP model.
+    tasks_started: Set[Tuple[str, str]] = field(default_factory=set)
+    # Internal (queued) ports this body dispatches to via
+    # <port>_internalInterfaceInvoke - a self thread-hop onto the own thread.
+    internal_dispatches: Set[str] = field(default_factory=set)
     # True when this body contains a call libclang could not resolve
     opaque: bool = False
 
@@ -234,6 +259,7 @@ class MethodInfo:
 class _UnitResult:
     methods: Dict[Tuple[str, str], MethodInfo]
     class_component: Dict[str, str]
+    class_bases: Dict[str, Set[str]]
     parsed_files: int
     failed_files: List[str]
     files_with_errors: Set[str]
@@ -275,6 +301,7 @@ def _extract_unit_result(extractor: "CallGraphExtractor") -> _UnitResult:
     return _UnitResult(
         methods=extractor.methods,
         class_component=extractor.class_component,
+        class_bases=extractor.class_bases,
         parsed_files=extractor.parsed_files,
         failed_files=extractor.failed_files,
         files_with_errors=extractor.files_with_errors,
@@ -312,6 +339,9 @@ class CallGraphExtractor:
         self.methods: Dict[Tuple[str, str], MethodInfo] = {}
         # Implementation class -> FPP component it implements, by inheritance
         self.class_component: Dict[str, str] = {}
+        # Class -> its direct base classes, so a task started in a shared mixin
+        # base (e.g. Drv::SocketComponentHelper) attributes to each driver.
+        self.class_bases: Dict[str, Set[str]] = {}
         self.parsed_files = 0
         self.failed_files: List[str] = []
         self.files_with_errors: Set[str] = set()
@@ -327,6 +357,8 @@ class CallGraphExtractor:
         """Merge one worker result in compilation-database order."""
         self.methods.update(result.methods)
         self.class_component.update(result.class_component)
+        for cls, bases in result.class_bases.items():
+            self.class_bases.setdefault(cls, set()).update(bases)
         self.parsed_files += result.parsed_files
         self.failed_files.extend(result.failed_files)
         self.files_with_errors.update(result.files_with_errors)
@@ -359,11 +391,14 @@ class CallGraphExtractor:
             "name": method.name,
             "calls": [list(call) for call in sorted(method.calls)],
             "ports": sorted(method.ports),
+            "unconditional_ports": sorted(method.unconditional_ports),
             "guarded_ports": sorted(method.guarded_ports),
             "fields_read": sorted(method.fields_read),
             "fields_written": sorted(method.fields_written),
             "event_severities": sorted(method.event_severities),
             "locks_touched": sorted(method.locks_touched),
+            "tasks_started": [list(t) for t in sorted(method.tasks_started)],
+            "internal_dispatches": sorted(method.internal_dispatches),
             "opaque": method.opaque,
         }
 
@@ -374,11 +409,14 @@ class CallGraphExtractor:
             name=data["name"],
             calls={tuple(call) for call in data["calls"]},
             ports=set(data["ports"]),
+            unconditional_ports=set(data.get("unconditional_ports", [])),
             guarded_ports=set(data["guarded_ports"]),
             fields_read=set(data["fields_read"]),
             fields_written=set(data["fields_written"]),
             event_severities=set(data["event_severities"]),
             locks_touched=set(data["locks_touched"]),
+            tasks_started={tuple(t) for t in data.get("tasks_started", [])},
+            internal_dispatches=set(data.get("internal_dispatches", [])),
             opaque=data["opaque"],
         )
 
@@ -389,6 +427,7 @@ class CallGraphExtractor:
                 for _, method in sorted(result.methods.items())
             ],
             "class_component": result.class_component,
+            "class_bases": {k: sorted(v) for k, v in result.class_bases.items()},
             "parsed_files": result.parsed_files,
             "failed_files": result.failed_files,
             "files_with_errors": sorted(result.files_with_errors),
@@ -403,6 +442,7 @@ class CallGraphExtractor:
         return _UnitResult(
             methods={method.key: method for method in methods},
             class_component=dict(data["class_component"]),
+            class_bases={k: set(v) for k, v in data.get("class_bases", {}).items()},
             parsed_files=data["parsed_files"],
             failed_files=list(data["failed_files"]),
             files_with_errors=set(data["files_with_errors"]),
@@ -808,9 +848,13 @@ class CallGraphExtractor:
                 continue
             base = child.referenced or child
             base_name = self._qualified_class_name(base) or base.spelling
-            if base_name and base_name.endswith(COMPONENT_BASE_SUFFIX):
+            if not base_name:
+                continue
+            # Record every base, not just the ComponentBase: a thread started in
+            # a shared mixin (Drv::SocketComponentHelper) must reach each driver.
+            self.class_bases.setdefault(cls, set()).add(base_name)
+            if base_name.endswith(COMPONENT_BASE_SUFFIX):
                 self.class_component[cls] = base_name[: -len(COMPONENT_BASE_SUFFIX)]
-                return
 
     def _walk_methods(self, cursor) -> None:
         """Find every method definition in the TU and record what it reaches"""
@@ -882,7 +926,7 @@ class CallGraphExtractor:
         text = source[cursor.extent.start.offset : cursor.extent.end.offset]
         return any(token in text for token in INCREMENT_TOKENS)
 
-    def _writes_first_operand(self, node, children) -> bool:
+    def _writes_first_operand(self, node, children, parents) -> bool:
         """Whether this expression mutates whatever its first child names"""
         cindex = self._cindex
         if node.kind == cindex.CursorKind.COMPOUND_ASSIGNMENT_OPERATOR:
@@ -892,16 +936,76 @@ class CallGraphExtractor:
         if node.kind == cindex.CursorKind.UNARY_OPERATOR:
             return self._is_increment(node)
         if node.kind == cindex.CursorKind.CALL_EXPR:
-            # A non-const method called on a member mutates that member
-            referenced = node.referenced
-            return (
-                referenced is not None
-                and referenced.kind == cindex.CursorKind.CXX_METHOD
-                and not referenced.is_const_method()
+            return self._call_mutates_object(node, parents)
+        return False
+
+    def _call_mutates_object(self, node, parents) -> bool:
+        """Whether a method call mutates the member it is invoked on.
+
+        Decided from clang's facts, never a name. A const method cannot mutate.
+        For a non-const call, only the outermost link of an accessor chain counts
+        (clang parents an inner link under the MEMBER_REF_EXPR that consumes it),
+        because F' getters use the const/non-const overload idiom: ``T&
+        get_x()`` is non-const yet ``m.get_x().read()`` or ``y = m.get_x()`` only
+        reads. A non-const call writes when its result is discarded (a mutation
+        statement) or returned by value (a mutator that also yields a status);
+        a reference-returning accessor whose result is read does not.
+        """
+        cindex = self._cindex
+        referenced = node.referenced
+        if (
+            referenced is None
+            or referenced.kind != cindex.CursorKind.CXX_METHOD
+            or referenced.is_const_method()
+        ):
+            return False
+        parent = parents.get(node.hash)
+        if parent is not None and parent.kind == cindex.CursorKind.MEMBER_REF_EXPR:
+            return False  # inner link; the outermost call decides
+        if parent is None or parent.kind.is_statement():
+            return True  # discarded result - a mutation statement
+        return not self._returns_reference(referenced)
+
+    def _returns_reference(self, method_cursor) -> bool:
+        """Whether a method returns a reference (an accessor into the object),
+        per clang's result type - the F' ``T& get_x()`` overload."""
+        with suppress(AttributeError, ValueError):
+            return method_cursor.result_type.kind in (
+                self._cindex.TypeKind.LVALUEREFERENCE,
+                self._cindex.TypeKind.RVALUEREFERENCE,
             )
         return False
 
-    def _scan_member_ref(self, node, info: MethodInfo) -> Optional[str]:
+    def _decl_packages_lock(self, decl) -> bool:
+        """Whether a struct/class/union declaration has an Os::Mutex (etc.) field
+        - i.e. it packages its own lock and self-synchronizes on access."""
+        cindex = self._cindex
+        with suppress(AttributeError, ValueError):
+            if decl is None or decl.kind not in (
+                cindex.CursorKind.STRUCT_DECL,
+                cindex.CursorKind.CLASS_DECL,
+                cindex.CursorKind.UNION_DECL,
+            ):
+                return False
+            for field in decl.get_children():
+                if field.kind != cindex.CursorKind.FIELD_DECL:
+                    continue
+                field_type = field.type.spelling or ""
+                if any(pattern.search(field_type) for pattern in LOCK_TYPE_PATTERNS):
+                    return True
+        return False
+
+    def _type_packages_lock(self, member_type) -> bool:
+        """Whether a member's type packages its own lock (a struct with a mutex
+        field). Such a member self-synchronizes on every access (the mutex
+        travels with the data), so, like an atomic, it is not a data-race field."""
+        with suppress(AttributeError, ValueError):
+            return self._decl_packages_lock(member_type.get_canonical().get_declaration())
+        return False
+
+    def _scan_member_ref(
+        self, node, info: MethodInfo, port_refs: List[Tuple[int, str]]
+    ) -> Optional[str]:
         """Record an output port or a lock touched here; name any other member
 
         :returns: the qualified member name when this is an ordinary field,
@@ -911,6 +1015,7 @@ class CallGraphExtractor:
         port = OUTPUT_PORT_MEMBER_RE.match(spelling)
         if port:
             info.ports.add(port.group("port"))
+            port_refs.append((node.extent.start.offset, port.group("port")))
             return None
 
         # A non-port member. Two threads touching the same field with no mutex,
@@ -921,18 +1026,62 @@ class CallGraphExtractor:
             return None
         owner = self._qualified_class_name(referenced.semantic_parent)
         if not owner:
+            # A field of an anonymous struct has no owner name. The common self-
+            # synchronizing pattern is exactly this - an anonymous mutex-guarded
+            # struct - so its inner fields drop out here, while the outer member is
+            # excluded below by its type packaging a lock.
             return None
 
         qualified = f"{owner}::{spelling}"
         type_name = ""
         with suppress(AttributeError, ValueError):
             type_name = referenced.type.spelling or ""
-        if any(marker in type_name for marker in LOCK_TYPE_MARKERS):
+        if any(pattern.search(type_name) for pattern in LOCK_TYPE_PATTERNS):
             info.locks_touched.add(qualified)
+            return None
+        if any(pattern.search(type_name) for pattern in ATOMIC_TYPE_PATTERNS):
+            # A std::atomic (or configured self-synchronized wrapper) member:
+            # concurrent access cannot tear or lose an update, so it is not a
+            # data-race field. (This is the common way to localize a guard - drop
+            # the mutex, make the field atomic - so it must not be flagged.)
+            return None
+        if self._type_packages_lock(referenced.type):
+            # A member whose type embeds its own mutex (a struct locked on every
+            # access) is self-synchronized just as an atomic is.
             return None
         return qualified
 
-    def _scan_call(self, node, info: MethodInfo) -> None:
+    def _scan_task_start(self, node, info: MethodInfo) -> None:
+        """Record a routine handed to ``Os::Task::Arguments``.
+
+        A component that builds ``Os::Task::Arguments(name, routine, this, ...)``
+        spawns a thread running ``routine``. F' socket drivers do this for their
+        read and reconnect loops; those threads are invisible to the FPP model.
+        """
+        cindex = self._cindex
+        type_name = ""
+        with suppress(AttributeError, ValueError):
+            type_name = node.type.spelling or ""
+        if "Task::Arguments" not in type_name:
+            return
+        for arg in node.get_arguments():
+            for sub in arg.walk_preorder():
+                if sub.kind != cindex.CursorKind.DECL_REF_EXPR:
+                    continue
+                ref = sub.referenced
+                if ref is None or ref.kind not in (
+                    cindex.CursorKind.CXX_METHOD,
+                    cindex.CursorKind.FUNCTION_DECL,
+                ):
+                    continue
+                key = self._method_key(ref)
+                if key is not None:
+                    info.tasks_started.add(key)
+                    return
+
+    def _scan_call(
+        self, node, info: MethodInfo, port_refs: List[Tuple[int, str]]
+    ) -> None:
         """Record the callee, and anything its generated name reveals"""
         cindex = self._cindex
         referenced = node.referenced
@@ -968,34 +1117,101 @@ class CallGraphExtractor:
             (OUTPUT_INVOKER_RE, "port", info.ports),
             (IS_CONNECTED_RE, "port", info.guarded_ports),
             (EVENT_HELPER_RE, "severity", info.event_severities),
+            (INTERNAL_INVOKER_RE, "port", info.internal_dispatches),
         ):
             match = pattern.match(name)
             if match:
                 target.add(match.group(group))
+                if pattern is OUTPUT_INVOKER_RE:
+                    port_refs.append((node.extent.start.offset, match.group(group)))
+
+    def _conditional_extent(self, node, children) -> Optional[Tuple[int, int]]:
+        """Extent of a construct whose body runs conditionally, or None.
+
+        Conservative: the whole construct's extent (condition included) is
+        treated as conditional, so a port call anywhere under an if/switch/loop/
+        ternary/short-circuit/catch is never reported unconditional. A call in a
+        controlling condition is thus also treated as conditional - under-
+        reporting, which is the safe direction (never a false "asserts always").
+        """
+        cindex = self._cindex
+        conditional_kinds = (
+            cindex.CursorKind.IF_STMT,
+            cindex.CursorKind.SWITCH_STMT,
+            cindex.CursorKind.FOR_STMT,
+            cindex.CursorKind.WHILE_STMT,
+            cindex.CursorKind.DO_STMT,
+            cindex.CursorKind.CXX_FOR_RANGE_STMT,
+            cindex.CursorKind.CONDITIONAL_OPERATOR,
+            cindex.CursorKind.CXX_TRY_STMT,
+        )
+        if node.kind in conditional_kinds:
+            return (node.extent.start.offset, node.extent.end.offset)
+        if node.kind == cindex.CursorKind.BINARY_OPERATOR and self._is_short_circuit(
+            node, children
+        ):
+            return (node.extent.start.offset, node.extent.end.offset)
+        return None
+
+    def _is_short_circuit(self, cursor, children) -> bool:
+        """Whether a binary expression is && or || (its right operand runs
+        conditionally on the left)."""
+        if len(children) < 2:
+            return False
+        location = cursor.location
+        if location is None or location.file is None:
+            return False
+        source = self._source_text(location.file.name)
+        if not source:
+            return False
+        between = source[
+            children[0].extent.end.offset : children[1].extent.start.offset
+        ]
+        return "&&" in between or "||" in between
 
     def _scan_body(self, method_cursor, info: MethodInfo) -> None:
         """Record calls, port references and member accesses in one body.
 
-        A single pass. Assignment left-hand sides are recorded as source
-        ranges, and a member reference is a write when it falls inside one, so
-        neither subtree re-walks nor tokenization are needed.
+        A single pass. Assignment left-hand sides and conditional constructs are
+        recorded as source ranges; a member reference is a write when it falls
+        inside a write range, and a port invocation is unconditional when it
+        falls outside every conditional range.
         """
         cindex = self._cindex
         write_ranges: List[Tuple[int, int]] = []
+        conditional_ranges: List[Tuple[int, int]] = []
         member_refs: List[Tuple[int, str]] = []
+        port_refs: List[Tuple[int, str]] = []
+
+        # Parent links from clang's own AST. Reading a method-call chain the way
+        # clang parses it - the outermost call, and whether clang made this call
+        # the object of a further access - is what tells a mutation from an
+        # accessor navigated for a read.
+        parents: Dict[int, Any] = {}
+        stack = [method_cursor]
+        while stack:
+            current = stack.pop()
+            for child in current.get_children():
+                parents[child.hash] = current
+                stack.append(child)
 
         for node in method_cursor.walk_preorder():
             children = list(node.get_children())
-            if children and self._writes_first_operand(node, children):
+            if children and self._writes_first_operand(node, children, parents):
                 target = children[0].extent
                 write_ranges.append((target.start.offset, target.end.offset))
 
+            conditional = self._conditional_extent(node, children)
+            if conditional is not None:
+                conditional_ranges.append(conditional)
+
             if node.kind == cindex.CursorKind.MEMBER_REF_EXPR:
-                member = self._scan_member_ref(node, info)
+                member = self._scan_member_ref(node, info, port_refs)
                 if member:
                     member_refs.append((node.extent.start.offset, member))
             elif node.kind == cindex.CursorKind.CALL_EXPR:
-                self._scan_call(node, info)
+                self._scan_call(node, info, port_refs)
+                self._scan_task_start(node, info)
 
         for offset, member in member_refs:
             if any(start <= offset < end for start, end in write_ranges):
@@ -1003,8 +1219,17 @@ class CallGraphExtractor:
             else:
                 info.fields_read.add(member)
 
-    def _resolve(self, key: Tuple[str, str]):
+        for offset, port in port_refs:
+            if not any(start <= offset < end for start, end in conditional_ranges):
+                info.unconditional_ports.add(port)
+
+    def _resolve(self, key: Tuple[str, str], owned: Optional[Set[str]] = None):
         """Transitively resolve one handler to what it reaches.
+
+        When ``owned`` is given (the classes making up one concrete component), a
+        call through a base virtual also follows the override defined in those
+        classes - e.g. a driver read loop in the base reaches recv_out only
+        through the concrete component's sendBuffer/getBuffer override.
 
         Returns:
             (output port names, opaque, functions visited, extra recorded facts)
@@ -1015,6 +1240,7 @@ class CallGraphExtractor:
         writes: Set[str] = set()
         locks: Set[str] = set()
         severities: Set[str] = set()
+        dispatches: Set[str] = set()
         opaque = False
         seen: Set[Tuple[str, str]] = set()
         stack = [key]
@@ -1038,16 +1264,35 @@ class CallGraphExtractor:
             writes |= info.fields_written
             locks |= info.locks_touched
             severities |= info.event_severities
+            dispatches |= info.internal_dispatches
             opaque = opaque or info.opaque
             stack.extend(info.calls - seen)
+            # Virtual dispatch: a call resolved to a base (SocketComponentHelper::
+            # sendBuffer) also reaches the same-named override in the concrete
+            # component's own classes - libclang only sees the base's static type,
+            # so follow the override by name within `owned`.
+            if owned is not None:
+                for _call_cls, call_name in info.calls:
+                    for cls in owned:
+                        override = (cls, call_name)
+                        if override in self.methods and override not in seen:
+                            stack.append(override)
 
-        # A field is a write wherever it is written, so reads are the rest
+        # A field is a write wherever it is written, so reads are the rest.
+        # Unconditional ports are the handler's OWN body only: a port invoked
+        # unconditionally inside a helper is only unconditional for the handler
+        # if the helper is called unconditionally, which this closure does not
+        # track - so restrict to the root body and under-report (never over-claim
+        # a guaranteed assert).
+        root = self.methods.get(key)
         extra = {
             "guarded_ports": sorted(guarded),
+            "unconditional_ports": sorted(root.unconditional_ports) if root else [],
             "fields_written": sorted(writes),
             "fields_read": sorted(reads - writes),
             "locks_taken": sorted(locks),
             "event_severities": sorted(severities),
+            "internal_dispatches": sorted(dispatches),
         }
         return ports, opaque, len(seen), extra
 
@@ -1118,6 +1363,8 @@ class CallGraphExtractor:
                 f"{' (opaque)' if opaque else ''}"
             )
 
+        self._attach_tasks(components)
+
         return {
             "version": FLOW_FORMAT_VERSION,
             "implemented_by": dict(sorted(self.class_component.items())),
@@ -1127,6 +1374,46 @@ class CallGraphExtractor:
             "not_generated": sorted(self.not_generated),
             "components": components,
         }
+
+    def _transitive_bases(self, root: str) -> Set[str]:
+        """Every class ``root`` derives from, directly or indirectly."""
+        seen: Set[str] = set()
+        stack = [root]
+        while stack:
+            for base in self.class_bases.get(stack.pop(), ()):
+                if base not in seen:
+                    seen.add(base)
+                    stack.append(base)
+        return seen
+
+    def _attach_tasks(self, components: Dict[str, dict]) -> None:
+        """Record, per component, the Os::Task threads it spawns and the output
+        ports each drives. A task started in a shared mixin base attaches to
+        every component that inherits it (TcpClient, Udp, LinuxUartDriver, ...)."""
+        class_tasks: Dict[str, Set[Tuple[str, str]]] = {}
+        for (cls, _name), method in self.methods.items():
+            if method.tasks_started:
+                class_tasks.setdefault(cls, set()).update(method.tasks_started)
+        if not class_tasks:
+            return
+
+        for impl_cls, component in self.class_component.items():
+            owned = {impl_cls} | self._transitive_bases(impl_cls)
+            routines: Set[Tuple[str, str]] = set()
+            for owned_cls in owned:
+                routines |= class_tasks.get(owned_cls, set())
+            if not routines:
+                continue
+            comp_entry = components.setdefault(
+                component, {"class": impl_cls, "handlers": {}}
+            )
+            tasks = comp_entry.setdefault("tasks", [])
+            for routine in sorted(routines):
+                ports, opaque, _visited, _extra = self._resolve(routine, owned=owned)
+                tasks.append(
+                    {"name": routine[1], "ports": sorted(ports), "opaque": opaque}
+                )
+                logger.debug(f"  {component} task {routine[1]} -> {sorted(ports)}")
 
     # ------------------------------------------------------------------
     # Entry point
@@ -1161,8 +1448,8 @@ class CallGraphExtractor:
             total=len(pending),
             desc="Parsing C++",
             unit="unit",
-            # Match the old bar: only on a real terminal, and never while
-            # --verbose logging is sharing stderr (tqdm would shred the log).
+            # Only on a real terminal, and never while --verbose logging is
+            # sharing stderr (tqdm would shred the log).
             disable=not pending
             or not sys.stderr.isatty()
             or logger.isEnabledFor(logging.DEBUG),

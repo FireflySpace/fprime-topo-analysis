@@ -13,9 +13,6 @@ Combined with the intra-component flow map from ``port_flow``, this is enough to
 walk real call chains across a topology. The guarded-port deadlock analysis and
 the queue priority analysis both build on it, so they cannot disagree about what
 "async" means.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import logging
@@ -60,12 +57,11 @@ STOP = object()
 # trips FW_ASSERT, which on flight hardware means FATAL and a reboot.
 DEFAULT_QUEUE_FULL = "assert"
 
-# Prefix of a real OS-thread origin (an active/queued instance's own thread).
-# The deadlock classifier only treats these as proof of a concurrent thread;
-# <external:...> and <unknown> are not.
+# Prefix of a real thread origin: an active/queued instance's own thread
+# ("<thread:inst>") or a task a component spawns via Os::Task
+# ("<thread:inst:routine>"). The deadlock classifier only treats these as proof
+# of a concurrent thread; <unknown> is not.
 THREAD_ORIGIN_PREFIX = "<thread:"
-# An unconnected input port modeled as a hand-written caller's thread.
-EXTERNAL_ORIGIN_PREFIX = "<external:"
 # Used when no thread origin reaches a port - genuinely unattributed, not proof
 # of a second thread.
 UNKNOWN_THREAD = "<unknown>"
@@ -321,6 +317,8 @@ class TopologyGraph:
         # intra-component flow should not be forced to supply one.
         self.port_threads: Dict[str, Set[str]] = {}
         self._origins_computed = False
+        self._connected: Optional[Set[str]] = None
+        self._trampolines: Dict[str, Set[str]] = {}
 
     # ------------------------------------------------------------------
     # Model loading
@@ -796,17 +794,23 @@ class TopologyGraph:
     def _compute_thread_origins(self) -> None:
         """Label every input port with the thread origins that can invoke it.
 
-        An origin is a thread of control: an active or queued instance, whose
-        handlers run off its own queue, or an external caller for an entry port
-        nothing in the topology drives. Origins propagate along synchronous and
-        guarded hops and stop at async hops, because crossing an async port
-        hands the work to the target's own thread.
+        An origin is a real thread of control: an active or queued instance
+        whose handlers run off its own queue; a thread a component spawns itself
+        in C++ via Os::Task (a driver's read/reconnect loop - not in the FPP
+        model, recovered from the call graph); or a cycle source (Svc::LinuxTimer,
+        a block driver) whose output port is driven by a loop main() runs rather
+        than by any input handler. Origins propagate along synchronous and guarded
+        hops and stop at async hops, because crossing an async port hands the work
+        to the target's own thread.
+
+        Unconnected ports are deliberately *not* treated as threads: an
+        unconnected getter is dead or pulled by reference, not an independent
+        thread, and modeling it as one only manufactures phantom hazards.
 
         Several analyses need this - which threads contend for a mutex, whether
         two threads reach one passive component, whether a handler is reachable
         at all - so it belongs to the graph rather than to any one of them.
         """
-        connected = self.connected_inputs()
         origins: List[Tuple[str, PortKey, SyncKind]] = []
 
         for name, info in self.instances.items():
@@ -821,18 +825,8 @@ class TopologyGraph:
                             )
                         )
 
-        # Unconnected input: hand-written code (driver/ISR/main) may drive it.
-        # Skip async, though: its handler runs on the owner's own thread (seeded
-        # above), so an external origin is a phantom thread. Also hits internals.
-        for name, info in self.instances.items():
-            for port_name, kinds in info.input_ports.items():
-                key = PortKey(name, port_name)
-                if str(key) not in connected:
-                    origins.extend(
-                        (f"<external:{key}>", key, kind)
-                        for kind in kinds
-                        if kind != SyncKind.ASYNC
-                    )
+        origins.extend(self._task_thread_origins())
+        origins.extend(self._spontaneous_thread_origins())
 
         for label, start, kind in origins:
             self._propagate_origin(label, start, kind)
@@ -845,10 +839,9 @@ class TopologyGraph:
         if start_info is None:
             return
 
-        # The entry port itself is reached by this origin (its caller runs on
-        # that thread), not just the ports its handler goes on to invoke. Without
-        # this an unconnected guarded entry reports <unknown> instead of its own
-        # <external:...> caller.
+        # The seed port itself is reached by this origin (its caller/spawner runs
+        # on that thread), not just the ports the handler goes on to invoke - e.g.
+        # a driver task's entry into the topology.
         self.port_threads.setdefault(str(start_port), set()).add(origin)
 
         seen: Set[Tuple[str, str]] = set()
@@ -862,6 +855,12 @@ class TopologyGraph:
             if (instance, flow_entry) in seen:
                 continue
             seen.add((instance, flow_entry))
+            if flow_entry in self.trampoline_entries(instance):
+                # The handler hands its work to the own thread via an internal
+                # queued port, so the caller's origin is absorbed here, as at any
+                # async hop. The own thread - seeded from that internal port -
+                # carries it onward, so downstream is not attributed to both.
+                continue
             for _source, dest, dest_info, kind in self.outward_hops(
                 instance, flow_entry
             ):
@@ -881,33 +880,207 @@ class TopologyGraph:
         self._compute_thread_origins()
 
     def threads_reaching(self, port: PortKey) -> Set[str]:
-        """Thread origins that can invoke one input port"""
+        """Thread origins that can invoke one input port.
+
+        A port with no computed origin is <unknown> only if something connects to
+        it - then a real but unattributed thread drives it. An unconnected port is
+        driven by nothing, so no thread reaches it (an empty set, never <unknown>):
+        treating a dead port as a phantom thread is what manufactures false races.
+        """
         self.ensure_thread_origins()
-        return set(self.port_threads.get(str(port), set())) or {UNKNOWN_THREAD}
+        found = set(self.port_threads.get(str(port), set()))
+        if found:
+            return found
+        return {UNKNOWN_THREAD} if str(port) in self._connected_input_set() else set()
+
+    def _connected_input_set(self) -> Set[str]:
+        """Cached set of every input port something in the topology drives"""
+        if self._connected is None:
+            self._connected = self.connected_inputs()
+        return self._connected
+
+    def trampoline_entries(self, instance: str) -> Set[str]:
+        """Input ports that hand their work to one of the instance's own internal
+        (queued) ports - a sync/guarded port that trampolines onto the own thread.
+
+        F' rate groups do this: a sync CycleIn either runs the cycle directly
+        (sync mode) or forwards it to the internal async CycleInInternal (async
+        mode), mode-exclusively. Modeling such a port as sync would carry its
+        caller's thread into the cycle work and, because the internal handler runs
+        the same body on the own thread, invent a two-thread race - both on the
+        member itself and on everything downstream. So it counts as the own
+        thread, and its caller's origin stops at it.
+        """
+        if instance in self._trampolines:
+            return self._trampolines[instance]
+        info = self.instances.get(instance)
+        found: Set[str] = set()
+        if info is not None:
+            queued = {
+                port
+                for port, kinds in info.input_ports.items()
+                if SyncKind.ASYNC in kinds
+            }
+            for port, kinds in info.input_ports.items():
+                if SyncKind.ASYNC in kinds:
+                    continue  # an async port is already the own thread
+                entries = {
+                    entry for kind in kinds for entry in info.flow_entries(port, kind)
+                }
+                if any(
+                    target in queued
+                    for entry in entries
+                    for target in self.flow.facet(
+                        info.component_name, entry, "internal_dispatches"
+                    )
+                ):
+                    found.add(port)
+        self._trampolines[instance] = found
+        return found
 
     def _origin_seeds(self, origin: str) -> List[Tuple[PortKey, SyncKind]]:
         """The port(s) and dispatch kind(s) a thread-origin token is seeded from."""
-        if origin.startswith(THREAD_ORIGIN_PREFIX):
-            name = origin[len(THREAD_ORIGIN_PREFIX) : -1]
-            info = self.instances.get(name)
-            if info is None:
-                return []
-            return [
-                (PortKey(name, port), SyncKind.ASYNC)
-                for port, kinds in info.input_ports.items()
-                if SyncKind.ASYNC in kinds
-            ]
-        if origin.startswith(EXTERNAL_ORIGIN_PREFIX):
-            instance, _, port = origin[len(EXTERNAL_ORIGIN_PREFIX) : -1].rpartition(".")
-            info = self.instances.get(instance)
-            if info is None:
-                return []
-            return [
-                (PortKey(instance, port), kind)
-                for kind in info.input_ports.get(port, set())
-                if kind != SyncKind.ASYNC
-            ]
-        return []  # <unknown> has no seed
+        if not origin.startswith(THREAD_ORIGIN_PREFIX):
+            return []  # <unknown> has no seed
+        label = origin[len(THREAD_ORIGIN_PREFIX) : -1]
+        if ":" in label:
+            # A spawned Os::Task thread ("<thread:instance:routine>"); it enters
+            # the topology at the destinations of the output ports it drives.
+            instance, routine = label.split(":", 1)
+            return self._task_output_seeds(instance, routine)
+        info = self.instances.get(label)
+        if info is None:
+            return []
+        seeds = [
+            (PortKey(label, port), SyncKind.ASYNC)
+            for port, kinds in info.input_ports.items()
+            if SyncKind.ASYNC in kinds
+        ]
+        # A passive cycle source (Svc::LinuxTimer) has no async input; its thread
+        # enters at the destinations of the ports it drives from main's loop.
+        seeds.extend(self._spontaneous_output_seeds(label))
+        return seeds
+
+    def _task_output_seeds(
+        self, instance: str, routine: str
+    ) -> List[Tuple[PortKey, SyncKind]]:
+        """Destinations of the output ports a spawned task drives, as seeds."""
+        info = self.instances.get(instance)
+        if info is None:
+            return []
+        seeds: List[Tuple[PortKey, SyncKind]] = []
+        for task in self.flow.tasks_for(info.component_name):
+            if task.get("name") != routine:
+                continue
+            for out_port in task.get("ports", ()):
+                for dest in self.destinations(instance, out_port):
+                    dest_info = self.instances.get(dest.instance)
+                    if dest_info is None:
+                        continue
+                    # Async dest queues to its own thread; the task thread stops.
+                    seeds.extend(
+                        (dest, kind)
+                        for kind in dest_info.input_ports.get(dest.port, set())
+                        if kind != SyncKind.ASYNC
+                    )
+        return seeds
+
+    def _task_thread_origins(self) -> List[Tuple[str, PortKey, SyncKind]]:
+        """Origins for threads a component spawns itself via Os::Task.
+
+        The FPP model does not show a driver's read/reconnect loop; the C++ call
+        graph found the output ports each such task drives. Each task is its own
+        thread of control, reaching the destinations of those ports (and onward).
+        """
+        origins: List[Tuple[str, PortKey, SyncKind]] = []
+        for name, info in self.instances.items():
+            for task in self.flow.tasks_for(info.component_name):
+                origin = f"{THREAD_ORIGIN_PREFIX}{name}:{task.get('name')}>"
+                origins.extend(
+                    (origin, start, kind)
+                    for start, kind in self._task_output_seeds(name, task.get("name"))
+                )
+        return origins
+
+    def _handler_driven_outputs(self, info: "InstanceInfo") -> Optional[Set[str]]:
+        """Output ports this instance emits from its input handlers or its tasks.
+
+        Returns None when the view is untrustworthy - some input handler is
+        opaque or absent, so a port missing from the set might still be driven by
+        it. Only a fully-resolved component may be judged a spontaneous emitter,
+        or an unresolved handler would be mistaken for a thread root.
+        """
+        entries: Set[str] = set()
+        for port_name, kinds in info.input_ports.items():
+            for kind in kinds:
+                entries.update(info.flow_entries(port_name, kind))
+        driven: Set[str] = set()
+        for entry in entries:
+            if not self.flow.is_precise(info.component_name, entry):
+                return None
+            driven.update(self.outputs_for(info, entry))
+        for task in self.flow.tasks_for(info.component_name):
+            driven.update(task.get("ports", ()))
+        return driven
+
+    def _spontaneous_outputs(self, name: str, info: "InstanceInfo") -> List[str]:
+        """Connected output ports this instance emits outside the topology.
+
+        A cycle source (Svc::LinuxTimer::startTimer, a block driver's run loop)
+        drives its output from a method main() calls, not from any input handler
+        or Os::Task. Such a port is connected yet driven by no modeled thread, so
+        its caller is a thread root; without this the tree it feeds is <unknown>.
+        """
+        driven = self._handler_driven_outputs(info)
+        if driven is None:
+            return []
+        return [
+            out_port
+            for out_port in info.output_ports
+            if out_port not in driven and self.destinations(name, out_port)
+        ]
+
+    def _spontaneous_output_seeds(self, name: str) -> List[Tuple[PortKey, SyncKind]]:
+        """Sync/guarded destinations of the ports an instance emits spontaneously.
+
+        An async destination queues to its own thread, so the source thread stops
+        there - the same rule as an Os::Task's output seeds.
+        """
+        info = self.instances.get(name)
+        if info is None:
+            return []
+        seeds: List[Tuple[PortKey, SyncKind]] = []
+        for out_port in self._spontaneous_outputs(name, info):
+            for dest in self.destinations(name, out_port):
+                dest_info = self.instances.get(dest.instance)
+                if dest_info is None:
+                    continue
+                seeds.extend(
+                    (dest, kind)
+                    for kind in dest_info.input_ports.get(dest.port, set())
+                    if kind != SyncKind.ASYNC
+                )
+        return seeds
+
+    def _spontaneous_thread_origins(self) -> List[Tuple[str, PortKey, SyncKind]]:
+        """Origins for output ports a component emits from an external loop.
+
+        The label is the emitting instance (e.g. <thread:linuxTimer>): main runs
+        that loop, but the instance is the identifiable handle for the thread. An
+        active instance that also emits spontaneously seeds the same label it
+        already has, so the two merge into one thread.
+        """
+        origins: List[Tuple[str, PortKey, SyncKind]] = []
+        for name in self.instances:
+            origins.extend(
+                (f"{THREAD_ORIGIN_PREFIX}{name}>", start, kind)
+                for start, kind in self._spontaneous_output_seeds(name)
+            )
+        return origins
+
+    def origin_seeds(self, origin: str) -> List[Tuple[PortKey, SyncKind]]:
+        """Public: the port(s) and dispatch kind(s) a thread origin starts from."""
+        return self._origin_seeds(origin)
 
     def origin_call_path(self, origin: str, entry: PortKey) -> Optional[List[str]]:
         """One call chain from a thread origin's seed down to ``entry``.

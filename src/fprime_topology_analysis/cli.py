@@ -5,9 +5,6 @@ The public commands start from an F Prime project or deployment source
 directory. This module identifies the deployment, prepares the generated FPP
 model and C++ compilation information when necessary, and builds the shared
 ``TopologyGraph`` used by every analysis.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import argparse
@@ -35,6 +32,19 @@ DEPLOYMENT_RE = re.compile(r"\bdeployment\s+topology\s+([A-Za-z_][A-Za-z0-9_]*)"
 # The trailing brace is required so the word "topology" in `@` doc-comment prose
 # ("if a future topology ever ...") is not mistaken for a declaration.
 TOPOLOGY_RE = re.compile(r"\btopology\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+# A component that owns a thread of its own (active or queued); its instances are
+# the <thread:...> seeds --thread completes on.
+THREADED_COMPONENT_RE = re.compile(r"\b(?:active|queued)\s+component\s+([A-Za-z_]\w*)")
+# One tokenizer pass so brace nesting and instance decls stay in source order:
+# 1=module name (+2 its brace), 3=instance name /4=its component, 5/6=other braces.
+# The module and instance alternatives come first so they win over the bare-brace
+# ones. String literals are blanked first, so format-string braces never unbalance.
+INSTANCE_SCAN_RE = re.compile(
+    r"\bmodule\s+([A-Za-z_]\w*)\s*(\{)"
+    r"|\binstance\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_][\w.]*)"
+    r"|(\{)"
+    r"|(\})"
+)
 RELEASE_BUILD_CACHE_RE = re.compile(
     r"^\s*Release build cache:\s*(?P<path>.+?)\s*$", re.MULTILINE
 )
@@ -131,6 +141,54 @@ def _complete_deployment(prefix="", parsed_args=None, **_):
             text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
             names.update(match.group(1) for match in TOPOLOGY_RE.finditer(text))
         return sorted(name for name in names if name.startswith(prefix))
+    except Exception:  # completion must never raise into the user's shell
+        return []
+
+
+def _thread_instance_names(root: Path) -> set[str]:
+    """Fully-qualified names of active/queued instances found by scanning FPP.
+
+    A lightweight stand-in for `--list-threads` for tab-completion: those thread
+    origins are exactly the active/queued instances, so a source scan reproduces
+    the names without building the model (a completer must never shell out to
+    fprime-util). Task-spawned threads (a component's Os::Task) are not visible
+    here; they need the built graph, so `--thread` still accepts them by hand.
+    """
+    threaded: set[str] = set()
+    texts: list[str] = []
+    for source in _walk_files(root, ".fpp"):
+        try:
+            raw = source.read_text(errors="replace")
+        except OSError:
+            continue
+        text = "\n".join(line.split("#", 1)[0] for line in raw.splitlines())
+        text = re.sub(r'"(?:[^"\\]|\\.)*"', '""', text)  # blank format-string braces
+        texts.append(text)
+        threaded.update(m.group(1) for m in THREADED_COMPONENT_RE.finditer(text))
+
+    names: set[str] = set()
+    for text in texts:
+        stack: list[str] = []
+        for m in INSTANCE_SCAN_RE.finditer(text):
+            if m.group(1) is not None:  # module NAME {
+                stack.append(m.group(1))
+            elif m.group(3) is not None:  # instance NAME: COMP
+                if m.group(4).rpartition(".")[2] in threaded:
+                    path = ".".join(s for s in stack if s)
+                    names.add(f"{path}.{m.group(3)}" if path else m.group(3))
+            elif m.group(5) is not None:  # some other {
+                stack.append("")
+            elif stack:  # }
+                stack.pop()
+    return names
+
+
+def complete_thread(prefix="", parsed_args=None, **_):
+    """Tab-complete --thread with active/queued instance names under the path arg."""
+    try:
+        given = getattr(parsed_args, "path", None) or Path.cwd()
+        root = _project_root(Path(given).expanduser().resolve())
+        return sorted(n for n in _thread_instance_names(root) if n.startswith(prefix))
     except Exception:  # completion must never raise into the user's shell
         return []
 
@@ -362,6 +420,12 @@ def _model_candidates(source: DeploymentSource) -> list[tuple[Path, Optional[Pat
     candidates: list[tuple[Path, Optional[Path]]] = []
     for analysis in source.project_root.rglob("fpp-analysis.json"):
         model = analysis.parent
+        # Skip fprime-util's info sub-builds (sub-build-*): they regenerate the
+        # FPP model - often with a newer mtime than the real build - but not the
+        # full C++ autocode, so analyzing against one skips every component whose
+        # generated header it never produced.
+        if any(part.startswith("sub-build") for part in model.parts):
+            continue
         if not _is_model_dir(model) or not _path_has_suffix(model, relative_top):
             continue
         build_root = _build_root_for(model, source.project_root)

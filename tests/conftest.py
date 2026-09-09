@@ -4,9 +4,6 @@ Shared fixtures for the topology analysis tests
 Building an FPP model means running the FPP tool chain over the dependency
 closure of a topology, which takes a few seconds. Models are therefore built
 once per session and cached by topology name.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import sys

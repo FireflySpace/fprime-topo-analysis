@@ -2,9 +2,6 @@
 # PYTHON_ARGCOMPLETE_OK
 """
 Topology checks CLI - run every analysis over one topology
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import sys

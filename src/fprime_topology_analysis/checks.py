@@ -9,9 +9,6 @@ reach a port.
 
 A check declares whether it needs the flow map. Checks that do are skipped with
 a note when none is supplied, rather than reporting on guesses.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 import logging
@@ -39,6 +36,10 @@ BUFFER_GET_TYPE = "Fw.BufferGet"
 TIME_TYPE = "Fw.Time"
 LOG_TYPE = "Fw.Log"
 TLM_TYPE = "Fw.Tlm"
+# Command registration: a component hands its opcodes to the dispatcher through
+# a Fw.CmdReg port. This runs once at startup, single-threaded, before tasks
+# start, so writes it makes (the dispatch table) are not a runtime race.
+CMD_REG_TYPE = "Fw.CmdReg"
 
 FATAL_SEVERITY = "FATAL"
 
@@ -52,6 +53,9 @@ class Finding:
     subject: str
     message: str
     evidence: List[str] = field(default_factory=list)
+    #: A machine-readable sub-kind within the check, for triage (e.g. the
+    #: data-race check tags each finding "dual-writer" or "torn-read").
+    category: Optional[str] = None
 
 
 class Check(ABC):
@@ -72,9 +76,10 @@ class Check(ABC):
         subject: str,
         message: str,
         evidence: Optional[List[str]] = None,
+        category: Optional[str] = None,
     ) -> Finding:
         """One finding from this check, stamped with its id"""
-        return Finding(self.id, severity, subject, message, evidence or [])
+        return Finding(self.id, severity, subject, message, evidence or [], category)
 
     # -- helpers shared by several checks --------------------------------
 
@@ -240,6 +245,58 @@ class UnconnectedPortInvoked(Check):
         return findings
 
 
+class UnconditionalUnconnectedPort(Check):
+    """A handler unconditionally invokes an unconnected port - it asserts every call"""
+
+    id = "unconditional-unconnected-port"
+    name = "Unconditional unconnected port"
+    requires_flow = True
+
+    def run(self, graph: TopologyGraph) -> List[Finding]:
+        findings: List[Finding] = []
+        for name, info in sorted(graph.instances.items()):
+            unconnected = {
+                port
+                for port in info.output_ports
+                if not graph.destinations(name, port)
+            }
+            if not unconnected:
+                continue
+
+            for port, entry, _kind in self.handlers(info):
+                # Ports this handler invokes on every execution (not inside a
+                # branch/loop), and not guarded by isConnected.
+                unconditional = set(
+                    graph.flow.facet(info.component_name, entry, "unconditional_ports")
+                )
+                guarded = set(
+                    graph.flow.facet(info.component_name, entry, "guarded_ports")
+                )
+                offending = sorted((unconditional & unconnected) - guarded)
+                if not offending:
+                    continue
+
+                reachable = graph.threads_reaching(PortKey(name, port))
+                findings.append(
+                    self.finding(
+                        severity=Severity.ERROR,
+                        subject=f"{name}.{port}",
+                        message=(
+                            f"Handler {entry} unconditionally invokes "
+                            f"{', '.join(offending)}, which nothing is connected to "
+                            f"and which it does not guard with isConnected. Invoking "
+                            f"an unconnected output port asserts - and this call is on "
+                            f"every path through the handler, so it asserts every time "
+                            f"the handler runs."
+                        ),
+                        evidence=[
+                            f"reachable from: {', '.join(sorted(reachable))}"
+                        ],
+                    )
+                )
+        return findings
+
+
 # ----------------------------------------------------------------------
 # 4 - pure sync cycles
 # ----------------------------------------------------------------------
@@ -383,6 +440,26 @@ class MemberAccess:
     locks: Tuple[str, ...] = ()
 
 
+# The two kinds of member data race, for triage. Both are real bugs.
+DUAL_WRITER = "dual-writer"  # two+ threads write it: an update can be lost
+TORN_READ = "torn-read"  # a reader on another thread sees a partial/stale value
+
+
+def _thread_list(threads: Set[str], cap: int = 12) -> str:
+    """Thread names for evidence: the ``<thread:...>`` wrapper stripped (they are
+    all threads), sorted, and capped - a broadly fanned-in member (e.g. a command
+    dispatcher's table, reached by every registrant) is unreadable if all 300+ are
+    listed, and the count already conveys the fan-in."""
+
+    def label(thread: str) -> str:
+        return thread[len("<thread:") : -1] if thread.startswith("<thread:") else thread
+
+    names = sorted(label(t) for t in threads)
+    if len(names) <= cap:
+        return ", ".join(names)
+    return ", ".join(names[:cap]) + f", (+{len(names) - cap} more)"
+
+
 class DataRace(Check):
     """Members reached by more than one thread, with at least one writer"""
 
@@ -407,20 +484,37 @@ class DataRace(Check):
         An async handler runs on the instance's own thread and is serialized
         with its other async handlers by the queue, so it is recorded as that
         one thread. A sync or guarded handler runs on whichever thread called
-        it, which is what makes the same member reachable from several.
+        it, which is what makes the same member reachable from several. A
+        trampoline port (one that hands its work to an own internal queued port)
+        also runs on the own thread: its sync-mode direct execution is the
+        mode-exclusive alternative to the queued path, never a second thread.
         """
         access: Dict[str, List[MemberAccess]] = {}
+        trampolines = graph.trampoline_entries(name)
         for port, entry, kind in self.handlers(info):
+            if info.port_types.get(port) == CMD_REG_TYPE:
+                # Command registration runs once at startup, single-threaded, so
+                # the dispatch table it builds is not accessed concurrently.
+                continue
             reads = graph.flow.facet(info.component_name, entry, "fields_read")
             writes = graph.flow.facet(info.component_name, entry, "fields_written")
             locks = graph.flow.facet(info.component_name, entry, "locks_taken")
             if not reads and not writes:
                 continue
 
-            if kind == SyncKind.ASYNC:
+            if kind == SyncKind.ASYNC or port in trampolines:
                 threads = frozenset({f"<thread:{name}>"})
             else:
-                threads = frozenset(graph.threads_reaching(PortKey(name, port)))
+                threads = frozenset(
+                    graph.threads_reaching(PortKey(name, port)) - {UNKNOWN_THREAD}
+                )
+                if not threads:
+                    # No real thread substantiates this handler as a concurrent
+                    # accessor - the port is unconnected (dead) or driven by a
+                    # caller no origin accounts for. It cannot prove a race, so
+                    # excluding it is the same discipline as the deadlock analysis
+                    # (a live hazard needs two distinct real threads).
+                    continue
 
             for member, writing in [(m, False) for m in reads] + [
                 (m, True) for m in writes
@@ -454,31 +548,46 @@ class DataRace(Check):
         return all(e.kind == SyncKind.ASYNC for e in accesses)
 
     @staticmethod
-    def _summarize(unguarded: List[MemberAccess]) -> Tuple[Severity, str]:
-        """How bad the unsynchronized access pattern is, and how to say it"""
+    def _summarize(unguarded: List[MemberAccess]) -> Tuple[Severity, str, str]:
+        """The pattern's severity, how to say it, and its triage kind.
+
+        Two kinds, both real bugs: DUAL_WRITER can lose a write outright;
+        TORN_READ keeps every write but lets a reader on another thread observe a
+        partially-written value - benign for a word-sized scalar, but a spliced,
+        invalid value for a multi-field member.
+        """
         writing = [e for e in unguarded if e.writes]
         writers = sorted(e.handler for e in writing)
         writer_threads = set().union(*(e.threads for e in writing)) if writing else set()
 
-        if not writers:
-            # Every write is synchronized; an unguarded reader can still see a
-            # torn value, but that is a weaker claim.
-            return Severity.INFO, (
-                "is written only under synchronization, but read outside it"
-            )
         if len(writing) >= 2 and len(writer_threads) >= 2:
             # Two unsynchronized writers on different threads: the writes
             # themselves interleave, which can lose one entirely.
-            return Severity.WARNING, (
-                f"is written from {len(writer_threads)} threads with no "
-                f"synchronization, by {', '.join(writers)}"
+            return (
+                Severity.WARNING,
+                (
+                    f"is written from {len(writer_threads)} threads with no "
+                    f"synchronization, by {', '.join(writers)}"
+                ),
+                DUAL_WRITER,
             )
-        # One writer, with readers on other threads. A reader can observe a
-        # stale or partially written value, but the writes cannot lose each
-        # other.
-        return Severity.INFO, (
-            f"is written without synchronization by {', '.join(writers)} "
-            f"while other threads read it"
+        if not writers:
+            # Every write is synchronized; an unguarded reader can still see a
+            # torn value.
+            return (
+                Severity.INFO,
+                "is written only under synchronization, but read outside it",
+                TORN_READ,
+            )
+        # One writer, with readers on other threads. A reader can observe a stale
+        # or partially written value, but the writes cannot lose each other.
+        return (
+            Severity.INFO,
+            (
+                f"is written without synchronization by {', '.join(writers)} "
+                f"while other threads read it"
+            ),
+            TORN_READ,
         )
 
     def classify(
@@ -487,10 +596,13 @@ class DataRace(Check):
         """Decide whether one member's access pattern is a race"""
         if not accesses:
             return None
-        threads: Set[str] = set().union(*(e.threads for e in accesses))
+        threads: Set[str] = set().union(*(e.threads for e in accesses)) - {UNKNOWN_THREAD}
 
-        # One thread cannot race with itself, and shared reads are safe
-        if len(threads) < 2 and UNKNOWN_THREAD not in threads:
+        # One thread cannot race with itself, and shared reads are safe. <unknown>
+        # never counts as a thread: a race needs two distinct named threads, not a
+        # single thread paired with an unattributed caller, which only ever
+        # manufactured phantom findings.
+        if len(threads) < 2:
             return None
         if not any(e.writes for e in accesses):
             return None
@@ -498,27 +610,24 @@ class DataRace(Check):
             return None
 
         unguarded = [e for e in accesses if e.kind != SyncKind.GUARDED and not e.locks]
-        severity, summary = self._summarize(unguarded)
+        severity, summary, kind = self._summarize(unguarded)
 
         short = member.rsplit("::", 1)[-1]
-        reach = (
-            "is reached from a caller no thread origin accounts for"
-            if threads == {UNKNOWN_THREAD}
-            else f"is reached by {len(threads)} threads"
-        )
+        reach = f"is reached by {len(threads)} threads"
         return self.finding(
             severity=severity,
             subject=f"{name}.{short}",
+            category=kind,
             message=(
                 f"{short} {reach} and {summary}. Concurrent access to it is "
                 f"unsynchronized."
             ),
             evidence=[
-                f"threads reaching this member: {', '.join(sorted(threads))}",
+                f"threads reaching this member: {_thread_list(threads)}",
                 *(
                     f"  {e.handler} [{e.kind}] "
                     f"{'writes' if e.writes else 'reads'} - "
-                    f"{', '.join(sorted(e.threads))}"
+                    f"{_thread_list(e.threads)}"
                     for e in sorted(accesses, key=lambda e: e.handler)
                 ),
             ],
@@ -1004,6 +1113,7 @@ class CpuAffinity(Check):
 CHECKS: List[Check] = [
     PriorityInversionWindow(),
     UnconnectedPortInvoked(),
+    UnconditionalUnconnectedPort(),
     SyncCycle(),
     PingCoverage(),
     DataRace(),

@@ -3,3 +3,10 @@ uv.lock
 *.sw[op]
 __pycache__/
 .DS_Store
+
+# Transient agent worktrees (each is its own checkout)
+.claude/worktrees/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/

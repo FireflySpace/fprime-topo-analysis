@@ -4,9 +4,6 @@ Regression tests for self re-queue priority drops
 Producer-versus-consumer thread priority is classified per connection by
 classify_priority_relation. These tests cover the case it cannot see: a chain
 that returns to the queue it started on at a lower priority.
-
-Copyright 2026, by the California Institute of Technology.
-ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
 """
 
 from fprime_topology_analysis.async_queue_analyzer import find_requeue_drops
