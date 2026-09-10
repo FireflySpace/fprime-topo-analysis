@@ -381,7 +381,19 @@ class PingCoverage(Check):
     def run(self, graph: TopologyGraph) -> List[Finding]:
         findings: List[Finding] = []
         for name, info in sorted(graph.instances.items()):
-            if not info.is_own_thread:
+            # An active component's thread and a queued component's queue-drain
+            # are both liveness contexts a ping proves: the ping is answered off
+            # the queue, so a hung thread or a stalled drain times it out. A
+            # passive component has neither, so a ping proves nothing there.
+            if info.is_own_thread:
+                context = "runs its own thread"
+                wedge = "If that thread wedges, nothing notices."
+                proves = f"proves nothing about {name}'s own thread"
+            elif info.is_queued:
+                context = "is queued but runs on no thread of its own"
+                wedge = "If its queue stops draining, nothing notices."
+                proves = f"proves nothing about whether {name}'s queue is draining"
+            else:
                 continue
 
             ping_inputs = self.inputs_of_type(info, PING_TYPE)
@@ -395,8 +407,8 @@ class PingCoverage(Check):
                         severity=Severity.WARNING,
                         subject=name,
                         message=(
-                            f"{name} runs its own thread but no health ping "
-                            f"reaches it. If that thread wedges, nothing notices."
+                            f"{name} {context} but no health ping reaches it. "
+                            f"{wedge}"
                         ),
                         evidence=[f"kind: {info.kind}"],
                     )
@@ -414,8 +426,7 @@ class PingCoverage(Check):
                         message=(
                             f"The ping port is {'/'.join(str(k) for k in sorted(kinds, key=str))}, "
                             f"not async, so it is answered on the pinger's thread. "
-                            f"It proves nothing about {name}'s own thread, while "
-                            f"reporting healthy."
+                            f"It {proves}, while reporting healthy."
                         ),
                         evidence=[f"instance kind: {info.kind}"],
                     )
@@ -438,11 +449,9 @@ class MemberAccess:
     writes: bool
     #: Locks the handler holds across the access, beyond the component mutex
     locks: Tuple[str, ...] = ()
-
-
-# The two kinds of member data race, for triage. Both are real bugs.
-DUAL_WRITER = "dual-writer"  # two+ threads write it: an update can be lost
-TORN_READ = "torn-read"  # a reader on another thread sees a partial/stale value
+    #: The input port whose handler this is, so its call chain can be traced
+    #: back to each reaching thread's origin (like the deadlock analysis does).
+    port: str = ""
 
 
 def _thread_list(threads: Set[str], cap: int = 12) -> str:
@@ -458,6 +467,18 @@ def _thread_list(threads: Set[str], cap: int = 12) -> str:
     if len(names) <= cap:
         return ", ".join(names)
     return ", ".join(names[:cap]) + f", (+{len(names) - cap} more)"
+
+
+def _accessor_threads(threads: Set[str], instance: str) -> str:
+    """Threads reaching a member of ``instance``, with that instance's own thread
+    shown as ``self`` rather than repeating the instance name - it is the subject,
+    so naming it on every line is noise."""
+    own = f"<thread:{instance}>"
+    foreign = {t for t in threads if t != own}
+    label = _thread_list(foreign) if foreign else ""
+    if own in threads:
+        label = f"{label}, self" if label else "self"
+    return label
 
 
 class DataRace(Check):
@@ -503,7 +524,16 @@ class DataRace(Check):
                 continue
 
             if kind == SyncKind.ASYNC or port in trampolines:
-                threads = frozenset({f"<thread:{name}>"})
+                if info.is_queued:
+                    # A queued component has no thread of its own; its async
+                    # handlers run - serialized by the queue - on whatever
+                    # thread(s) pump it. Attribute them there, not to a phantom
+                    # own thread, so its members do not appear self-raced.
+                    threads = frozenset(graph.pump_threads(name))
+                else:
+                    threads = frozenset({f"<thread:{name}>"})
+                if not threads:
+                    continue
             else:
                 threads = frozenset(
                     graph.threads_reaching(PortKey(name, port)) - {UNKNOWN_THREAD}
@@ -516,16 +546,21 @@ class DataRace(Check):
                     # (a live hazard needs two distinct real threads).
                     continue
 
+            # For a plain input port the entry repeats the port name; only a
+            # command port (entry "cmd:<MNEMONIC>") differs, and there both parts
+            # carry information.
+            handler_label = port if entry == port else f"{port}:{entry}"
             for member, writing in [(m, False) for m in reads] + [
                 (m, True) for m in writes
             ]:
                 access.setdefault(member, []).append(
                     MemberAccess(
-                        handler=f"{port}:{entry}",
+                        handler=handler_label,
                         kind=kind,
                         threads=threads,
                         writes=writing,
                         locks=tuple(sorted(locks)),
+                        port=port,
                     )
                 )
         return access
@@ -548,90 +583,77 @@ class DataRace(Check):
         return all(e.kind == SyncKind.ASYNC for e in accesses)
 
     @staticmethod
-    def _summarize(unguarded: List[MemberAccess]) -> Tuple[Severity, str, str]:
-        """The pattern's severity, how to say it, and its triage kind.
+    def _race_threads(accesses: List[MemberAccess]) -> Set[str]:
+        """The distinct real threads that reach a member (dropping <unknown>)."""
+        if not accesses:
+            return set()
+        return set().union(*(e.threads for e in accesses)) - {UNKNOWN_THREAD}
 
-        Two kinds, both real bugs: DUAL_WRITER can lose a write outright;
-        TORN_READ keeps every write but lets a reader on another thread observe a
-        partially-written value - benign for a word-sized scalar, but a spliced,
-        invalid value for a multi-field member.
+    def _is_race(self, accesses: List[MemberAccess]) -> bool:
+        """Whether a member's access pattern is a race worth reporting.
+
+        Two or more distinct real threads reach it, at least one writes, and
+        nothing already serializes them. <unknown> never counts as a thread: a
+        race needs two distinct named threads, not one paired with an
+        unattributed caller (which only ever manufactured phantom findings). We
+        deliberately do not classify the shape beyond this - the point is to show
+        who touches the member and how each thread gets there.
         """
-        writing = [e for e in unguarded if e.writes]
-        writers = sorted(e.handler for e in writing)
-        writer_threads = set().union(*(e.threads for e in writing)) if writing else set()
-
-        if len(writing) >= 2 and len(writer_threads) >= 2:
-            # Two unsynchronized writers on different threads: the writes
-            # themselves interleave, which can lose one entirely.
-            return (
-                Severity.WARNING,
-                (
-                    f"is written from {len(writer_threads)} threads with no "
-                    f"synchronization, by {', '.join(writers)}"
-                ),
-                DUAL_WRITER,
-            )
-        if not writers:
-            # Every write is synchronized; an unguarded reader can still see a
-            # torn value.
-            return (
-                Severity.INFO,
-                "is written only under synchronization, but read outside it",
-                TORN_READ,
-            )
-        # One writer, with readers on other threads. A reader can observe a stale
-        # or partially written value, but the writes cannot lose each other.
-        return (
-            Severity.INFO,
-            (
-                f"is written without synchronization by {', '.join(writers)} "
-                f"while other threads read it"
-            ),
-            TORN_READ,
-        )
+        threads = self._race_threads(accesses)
+        if len(threads) < 2:
+            return False
+        if not any(e.writes for e in accesses):
+            return False
+        return not self._is_synchronized(accesses)
 
     def classify(
         self, name: str, member: str, accesses: List[MemberAccess]
     ) -> Optional[Finding]:
-        """Decide whether one member's access pattern is a race"""
-        if not accesses:
-            return None
-        threads: Set[str] = set().union(*(e.threads for e in accesses)) - {UNKNOWN_THREAD}
+        """A finding for one member's access pattern, or None if it is not a race.
 
-        # One thread cannot race with itself, and shared reads are safe. <unknown>
-        # never counts as a thread: a race needs two distinct named threads, not a
-        # single thread paired with an unattributed caller, which only ever
-        # manufactured phantom findings.
-        if len(threads) < 2:
+        The finding just says who accesses the member and how each thread reaches
+        it - no dual-writer/torn-read split; both are unsynchronized shared state
+        and the fix is the same. The dedicated analyzer adds the full per-thread
+        call chain (like the deadlock analysis) when asked."""
+        if not self._is_race(accesses):
             return None
-        if not any(e.writes for e in accesses):
-            return None
-        if self._is_synchronized(accesses):
-            return None
-
-        unguarded = [e for e in accesses if e.kind != SyncKind.GUARDED and not e.locks]
-        severity, summary, kind = self._summarize(unguarded)
-
+        threads = self._race_threads(accesses)
         short = member.rsplit("::", 1)[-1]
-        reach = f"is reached by {len(threads)} threads"
+
+        def group(label: str, entries: List[MemberAccess]) -> List[str]:
+            if not entries:
+                return []
+            return [f"{label}:"] + [
+                f"  {e.handler} [{e.kind}] - {_accessor_threads(e.threads, name)}"
+                for e in sorted(entries, key=lambda e: e.handler)
+            ]
+
+        writers = [e for e in accesses if e.writes]
+        readers = [e for e in accesses if not e.writes]
         return self.finding(
-            severity=severity,
+            severity=Severity.WARNING,
             subject=f"{name}.{short}",
-            category=kind,
-            message=(
-                f"{short} {reach} and {summary}. Concurrent access to it is "
-                f"unsynchronized."
-            ),
+            message=f"{short} is reached by {len(threads)} threads.",
             evidence=[
-                f"threads reaching this member: {_thread_list(threads)}",
-                *(
-                    f"  {e.handler} [{e.kind}] "
-                    f"{'writes' if e.writes else 'reads'} - "
-                    f"{_thread_list(e.threads)}"
-                    for e in sorted(accesses, key=lambda e: e.handler)
-                ),
+                f"threads reaching this member: {_accessor_threads(threads, name)}",
+                *group("writers", writers),
+                *group("readers", readers),
             ],
         )
+
+    def races(
+        self, graph: TopologyGraph
+    ) -> Dict[str, Tuple[str, List[MemberAccess]]]:
+        """subject ("instance.member") -> (instance, accessors) for every raced
+        member. Lets the analyzer trace each accessor's call chain without
+        re-deriving the access map or parsing evidence strings."""
+        out: Dict[str, Tuple[str, List[MemberAccess]]] = {}
+        for name, info in sorted(graph.instances.items()):
+            for member, accesses in sorted(self._access_map(graph, name, info).items()):
+                if self._is_race(accesses):
+                    short = member.rsplit("::", 1)[-1]
+                    out[f"{name}.{short}"] = (name, accesses)
+        return out
 
 
 # ----------------------------------------------------------------------
@@ -1109,6 +1131,85 @@ class CpuAffinity(Check):
         return findings
 
 
+# ----------------------------------------------------------------------
+# 14 - declared-but-dead telemetry and events
+# ----------------------------------------------------------------------
+
+
+class DeadTelemetry(Check):
+    """Telemetry channels never written and events never emitted in the C++.
+
+    A declared ``telemetry Foo: T`` generates ``tlmWrite_Foo``; a declared
+    ``event Bar`` generates ``log_<severity>_Bar``. A channel nothing ever writes
+    leaves ground a value that never updates; an event never logged can never
+    fire. Both are latent defects - the dictionary advertises data the flight
+    software never produces - so this is a warning, not an error: nothing
+    crashes, but the ground picture is silently wrong.
+
+    "Anywhere in the component" is the right scope, not "in a port handler":
+    telemetry and events are routinely emitted from FPP lifecycle hooks
+    (parametersLoaded, parameterUpdated) and the helpers they call, which are not
+    port handlers. So the written/emitted set is the whole-component union the
+    extractor aggregates across every method (component_facet), and a channel
+    outside it is genuinely dead.
+
+    Opacity is not a false-positive risk here, unlike the port-reachability
+    checks: tlmWrite_/log_ are always direct named calls, captured even in an
+    otherwise-opaque body. Only a component the C++ analysis never covered is
+    skipped - claiming its channels are dead would be a guess, not a finding.
+    """
+
+    id = "dead-telemetry"
+    name = "Dead telemetry and events"
+    requires_flow = True
+
+    def run(self, graph: TopologyGraph) -> List[Finding]:
+        findings: List[Finding] = []
+        for name, info in sorted(graph.instances.items()):
+            channels = info.declared_channels()
+            events = info.declared_events()
+            if not channels and not events:
+                continue
+            component = info.component_name
+            if not graph.flow.has_component(component):
+                continue  # C++ not analyzed for this component: cannot judge
+            written = set(graph.flow.component_facet(component, "tlm_writes"))
+            logged = set(graph.flow.component_facet(component, "events_emitted"))
+
+            for channel in channels:
+                if channel in written:
+                    continue
+                findings.append(
+                    self.finding(
+                        severity=Severity.WARNING,
+                        subject=f"{name}.{channel}",
+                        message=(
+                            f"{name} declares telemetry channel {channel}, but "
+                            f"nothing calls tlmWrite_{channel} anywhere in its C++. "
+                            f"The channel is in the dictionary yet never populated, "
+                            f"so ground sees a value that never updates."
+                        ),
+                        category="dead-channel",
+                    )
+                )
+            for event in events:
+                if event in logged:
+                    continue
+                findings.append(
+                    self.finding(
+                        severity=Severity.WARNING,
+                        subject=f"{name}.{event}",
+                        message=(
+                            f"{name} declares event {event}, but nothing logs it "
+                            f"anywhere in its C++. The event is in the dictionary yet "
+                            f"can never fire."
+                        ),
+                        category="dead-event",
+                    )
+                )
+        return findings
+
+
 #: Every check, in the order they are reported
 CHECKS: List[Check] = [
     PriorityInversionWindow(),
@@ -1124,6 +1225,7 @@ CHECKS: List[Check] = [
     QueueOverflow(),
     CommandTelemetryPaths(),
     CpuAffinity(),
+    DeadTelemetry(),
 ]
 
 

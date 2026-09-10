@@ -142,6 +142,66 @@ def test_conditional_unconnected_port_is_only_the_reachability_warning(
     assert "guardedOut" not in finding.message
 
 
+def _dead_tlm_graph(
+    has_component=True, written=("Alive", "ViaHelper"), logged=("Fired",)
+):
+    """A minimal graph carrying one instance with declared channels/events and an
+    injected whole-component written/emitted set, so the dead-telemetry check
+    needs no toolchain."""
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(
+        component_name="RegTest.DeadTelemetry",
+        declared_channels=lambda: ["Alive", "ViaHelper", "Dead"],
+        declared_events=lambda: ["Fired", "NeverFires"],
+    )
+    facets = {"tlm_writes": list(written), "events_emitted": list(logged)}
+    return SimpleNamespace(
+        instances={"top.dead": info},
+        flow=SimpleNamespace(
+            has_component=lambda _c: has_component,
+            component_facet=lambda _c, name: facets.get(name, []),
+        ),
+    )
+
+
+def test_dead_telemetry_flags_only_unwritten_declarations():
+    """A declared channel/event with no write/emit is flagged; the populated ones
+    (including one written only through a helper) are not."""
+    from fprime_topology_analysis.checks import DeadTelemetry
+
+    findings = DeadTelemetry().run(_dead_tlm_graph())
+
+    subjects = {f.subject: (f.severity, f.category) for f in findings}
+    assert set(subjects) == {"top.dead.Dead", "top.dead.NeverFires"}
+    assert subjects["top.dead.Dead"] == (Severity.WARNING, "dead-channel")
+    assert subjects["top.dead.NeverFires"] == (Severity.WARNING, "dead-event")
+
+
+def test_dead_telemetry_skips_uncovered_component():
+    """A component absent from the C++ flow map was never analyzed, so claiming
+    its channels are dead would be a guess - it is skipped."""
+    from fprime_topology_analysis.checks import DeadTelemetry
+
+    assert DeadTelemetry().run(_dead_tlm_graph(has_component=False)) == []
+
+
+def test_dead_telemetry_counts_writes_from_any_method():
+    """A channel/event emitted anywhere in the component - e.g. from a lifecycle
+    hook, not a port handler - is in the whole-component aggregate and so is not
+    flagged dead."""
+    from fprime_topology_analysis.checks import DeadTelemetry
+
+    findings = DeadTelemetry().run(
+        _dead_tlm_graph(
+            written=("Alive", "ViaHelper", "Dead"),
+            logged=("Fired", "NeverFires"),
+        )
+    )
+
+    assert findings == []
+
+
 def test_all_checks_run_without_error(model_builder):
     """Every check must survive a real topology without raising"""
     graph = graph_for(model_builder("real_buffermanager_clean"))

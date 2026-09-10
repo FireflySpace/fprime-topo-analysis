@@ -2,41 +2,36 @@
 # PYTHON_ARGCOMPLETE_OK
 """Data-race triage for one F' topology.
 
-The member data-race check on its own, split by kind so each bucket can be
-worked separately:
+The member data-race check on its own: every component member that two or more
+real threads reach with at least one unsynchronized writer. There is no
+dual-writer/torn-read split - both are unsynchronized shared state and the fix
+is the same - so the report just shows *who* touches each member and, with
+``--call-chains``, *how each thread gets there*: the full port call chain from
+the thread's origin down to the accessing handler, exactly as the guarded-port
+deadlock analysis traces a lock.
 
-  dual-writer  two or more threads write the member with no lock - a write can
-               be lost outright.
-  torn-read    the writes are ordered, but an unsynchronized reader on another
-               thread can observe a partially-written value. Harmless for a
-               word-sized scalar; a spliced, invalid value for a multi-field
-               member (a quaternion, a config struct).
-
-Both are real bugs - the kind says only how it breaks, so lost-update cases can
-be triaged apart from torn/stale reads. By default the same member on many
-instances of one component type is collapsed to a single entry (many instances
-of one component with the same unguarded field are one thing to fix);
---per-instance shows each.
+By default the same member on many instances of one component type is collapsed
+to a single entry (many instances of one component with the same unguarded field
+are one thing to fix); ``--per-instance`` shows each.
 """
 
 import argparse
 import json
 import logging
 import sys
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import cli
-from .checks import DUAL_WRITER, TORN_READ, DataRace, Finding
+from .checks import DataRace, Finding, MemberAccess, _accessor_threads
 from .port_flow import UnresolvedFlowError
-from .topology_graph import Severity, TopologyGraph
+from .topology_graph import (
+    THREAD_ORIGIN_PREFIX,
+    PortKey,
+    Severity,
+    TopologyGraph,
+)
 
 logger = logging.getLogger(__name__)
-
-KINDS = (DUAL_WRITER, TORN_READ)
-KIND_BLURB = {
-    DUAL_WRITER: "a write can be lost",
-    TORN_READ: "a reader can see a partial/stale value",
-}
 
 
 def _instance(subject: str) -> str:
@@ -65,93 +60,156 @@ def _group_by_type(
     return groups
 
 
-def _render(finding: Finding, instances: List[str], component: str) -> List[str]:
-    """One entry. ``instances`` empty -> per-instance mode (show the subject as
-    is); otherwise a collapsed group named by component type."""
-    head = f"  [{finding.severity.value.upper()}] "
-    out: List[str]
-    if not instances:
-        out = [head + finding.subject, f"    {finding.message}"]
-    else:
-        out = [
-            head + f"{component}::{_member(finding.subject)}  "
-            f"({len(instances)} instance(s))",
-            f"    {finding.message}",
-        ]
+def _thread_label(thread: str) -> str:
+    if thread.startswith(THREAD_ORIGIN_PREFIX):
+        return thread[len(THREAD_ORIGIN_PREFIX) : -1]
+    return thread
+
+
+def _chain_lines(graph: TopologyGraph, instance: str, access: MemberAccess) -> List[str]:
+    """Per thread, the port call chain from its origin down to this accessor -
+    the same ``origin_call_path`` tracing the guarded-port deadlock analysis uses
+    for a lock, but ending at the handler that touches the member."""
+    out: List[str] = []
+    for thread in sorted(access.threads):
+        if not thread.startswith(THREAD_ORIGIN_PREFIX):
+            continue
+        label = _thread_label(thread)
+        if thread == f"{THREAD_ORIGIN_PREFIX}{instance}>":
+            label = "self"
+        path = graph.origin_call_path(thread, PortKey(instance, access.port))
+        if not path:
+            out.append(f"        reached by {label}: (own thread, direct entry)")
+            continue
+        out.append(f"        reached by {label}:")
+        out.extend(f"          {hop}" for hop in path)
+    return out
+
+
+def _accessor_lines(
+    graph: TopologyGraph,
+    instance: str,
+    accesses: List[MemberAccess],
+    call_chains: bool,
+) -> List[str]:
+    """Who accesses the member: writers then readers, each with its threads, and
+    (unless suppressed) each thread's full call chain to the accessing port."""
+    lines: List[str] = []
+    for label, want_write in (("writers", True), ("readers", False)):
+        group = sorted(
+            (e for e in accesses if e.writes == want_write), key=lambda e: e.handler
+        )
+        if not group:
+            continue
+        lines.append(f"    {label}:")
+        for access in group:
+            lines.append(
+                f"      {access.handler} [{access.kind}] - "
+                f"{_accessor_threads(access.threads, instance)}"
+            )
+            if call_chains:
+                lines.extend(_chain_lines(graph, instance, access))
+    return lines
+
+
+def _render(
+    finding: Finding,
+    instances: List[str],
+    races: Dict[str, Tuple[str, List[MemberAccess]]],
+    graph: TopologyGraph,
+    call_chains: bool,
+) -> List[str]:
+    """One entry, under its component's section header. A single instance is
+    named inline; many collapse to a count with the list below."""
+    sev = finding.severity.value.upper()
+    # Per-instance mode shows the full subject; a collapsed group shows the bare
+    # member (the component is already the section header).
+    name = finding.subject if not instances else _member(finding.subject)
+
+    tags: List[str] = []
+    if len(instances) == 1:
+        tags.append(instances[0])
+    elif len(instances) > 1:
+        tags.append(f"{len(instances)} instances")
+    paren = f"  ({', '.join(tags)})" if tags else ""
+
+    out = [f"  [{sev}] {name}{paren}", f"    {finding.message}"]
+    if len(instances) > 1:
         listed = ", ".join(instances[:8])
         if len(instances) > 8:
             listed += f", (+{len(instances) - 8} more)"
         out.append(f"    instances: {listed}")
-    out.extend(f"      {item}" for item in finding.evidence)
+
+    entry = races.get(finding.subject)
+    if entry:
+        inst_name, accesses = entry
+        out.extend(_accessor_lines(graph, inst_name, accesses, call_chains))
+    else:
+        out.extend(f"    {item}" for item in finding.evidence)
     out.append("")
     return out
 
 
 def format_report(
     findings: List[Finding],
-    kinds: Set[str],
     graph: TopologyGraph,
     per_instance: bool = False,
+    call_chains: bool = False,
+    races: Optional[Dict[str, Tuple[str, List[MemberAccess]]]] = None,
 ) -> str:
-    """Group by kind (most dangerous first), collapsing per-type by default."""
-    by_kind = {kind: [f for f in findings if f.category == kind] for kind in KINDS}
-    shown = [kind for kind in KINDS if kind in kinds]
+    """Group raced members by component; show who accesses each and how.
+
+    ``races`` maps each subject to its accessors (for the who-accesses body and
+    call chains); computed from the graph when not supplied."""
+    if races is None:
+        races = DataRace().races(graph)
 
     lines: List[str] = ["=" * 72, "Data Race Triage", "=" * 72, ""]
     lines.append(f"Component instances: {len(graph.instances)}")
-    for kind in KINDS:
-        count = len(by_kind[kind])
-        if per_instance:
-            lines.append(f"  {kind:12} ({KIND_BLURB[kind]}): {count}")
-        else:
-            patterns = len(_group_by_type(by_kind[kind], graph))
-            lines.append(
-                f"  {kind:12} ({KIND_BLURB[kind]}): "
-                f"{patterns} pattern(s) across {count} instance(s)"
-            )
+    if per_instance:
+        lines.append(f"  {len(findings)} raced member(s)")
+    else:
+        patterns = len(_group_by_type(findings, graph))
+        lines.append(
+            f"  {patterns} raced member(s) across {len(findings)} instance(s)"
+        )
     lines.append("")
 
-    if not any(by_kind[kind] for kind in shown):
-        lines.append("No data races in the selected kind(s).")
+    if not findings:
+        lines.append("No data races.")
         lines.append("")
         return "\n".join(lines)
 
-    for kind in shown:
+    by_component: Dict[str, List[Finding]] = {}
+    for finding in findings:
+        by_component.setdefault(_component(graph, finding.subject), []).append(finding)
+
+    for component in sorted(by_component):
         lines.append("-" * 72)
-        lines.append(f"{kind}  -  {KIND_BLURB[kind]}")
+        lines.append(component)
         lines.append("-" * 72)
-        if not by_kind[kind]:
-            lines.append("  (none)")
-            lines.append("")
-            continue
+        group = by_component[component]
         if per_instance:
-            for finding in sorted(by_kind[kind], key=lambda f: f.subject):
-                lines.extend(_render(finding, [], ""))
+            for finding in sorted(group, key=lambda f: f.subject):
+                lines.extend(_render(finding, [], races, graph, call_chains))
         else:
-            groups = _group_by_type(by_kind[kind], graph)
-            for (component, _member_name), group in sorted(groups.items()):
-                representative = min(group, key=lambda f: f.subject)
-                instances = sorted(_instance(f.subject) for f in group)
-                lines.extend(_render(representative, instances, component))
+            by_member = _group_by_type(group, graph)
+            for (_comp, _member_name), members in sorted(
+                by_member.items(), key=lambda kv: kv[0][1]
+            ):
+                representative = min(members, key=lambda f: f.subject)
+                instances = sorted(_instance(f.subject) for f in members)
+                lines.extend(
+                    _render(representative, instances, races, graph, call_chains)
+                )
     return "\n".join(lines)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Triage member data races in an F' topology, split by kind",
-        epilog=(
-            f"Kinds: {DUAL_WRITER} ({KIND_BLURB[DUAL_WRITER]}); "
-            f"{TORN_READ} ({KIND_BLURB[TORN_READ]})."
-        ),
-    )
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register this analyzer's options on a parser (shared by the standalone
+    CLI and the ``fprime-lint data-race`` subcommand)."""
     cli.add_topology_args(parser)
     cli.add_report_args(parser)
-    parser.add_argument(
-        "--kind",
-        choices=KINDS,
-        action="append",
-        help="Show only this kind (repeatable; default: both)",
-    )
     parser.add_argument(
         "--instance",
         help="Only members whose instance path starts with this prefix",
@@ -161,9 +219,17 @@ def main() -> int:
         action="store_true",
         help="Do not collapse instances of one component type; show each",
     )
-    args = cli.parse_args(parser)
-    cli.configure_logging(args.verbose)
+    parser.add_argument(
+        "--no-call-chains",
+        dest="call_chains",
+        action="store_false",
+        help="Suppress the per-thread call chains (shown by default): the full "
+        "port call chain from every reaching thread's origin down to each accessor",
+    )
 
+
+def run(args) -> int:
+    """Run the data-race triage from already-parsed arguments."""
     try:
         graph = cli.load_graph(args, cli.load_flow(args))
     except UnresolvedFlowError as e:
@@ -174,14 +240,16 @@ def main() -> int:
     findings = DataRace().run(graph)
     if args.instance:
         findings = [f for f in findings if f.subject.startswith(args.instance)]
-    kinds: Set[str] = set(args.kind) if args.kind else set(KINDS)
-    # The report gets every finding so the summary always counts both kinds;
-    # --kind only turns off *printing* a kind's entries, not counting it.
+
     cli.write_or_print(
-        format_report(findings, kinds, graph, per_instance=args.per_instance),
+        format_report(
+            findings,
+            graph,
+            per_instance=args.per_instance,
+            call_chains=args.call_chains,
+        ),
         args.output,
     )
-    shown = [f for f in findings if f.category in kinds]
 
     if args.json:
         cli.write_or_print(
@@ -191,12 +259,11 @@ def main() -> int:
                         {
                             "subject": f.subject,
                             "component": _component(graph, f.subject),
-                            "kind": f.category,
                             "severity": f.severity.value,
                             "message": f.message,
                             "evidence": f.evidence,
                         }
-                        for f in shown
+                        for f in findings
                     ]
                 },
                 indent=2,
@@ -207,7 +274,17 @@ def main() -> int:
     if args.fail_on == "never":
         return 0
     threshold = Severity(args.fail_on).rank
-    return len([f for f in shown if f.severity.rank >= threshold])
+    return len([f for f in findings if f.severity.rank >= threshold])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Show member data races in an F' topology and who reaches them",
+    )
+    add_cli_arguments(parser)
+    args = cli.parse_args(parser)
+    cli.configure_logging(args.verbose)
+    return run(args)
 
 
 if __name__ == "__main__":

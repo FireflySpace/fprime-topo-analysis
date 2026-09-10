@@ -200,10 +200,38 @@ class InstanceInfo:
 
     @property
     def is_own_thread(self) -> bool:
-        """Whether handlers on this instance run on a thread of their own"""
-        return self.kind in (
-            fpm_fpp_ast.fpp_ast.ComponentKind.ACTIVE,
-            fpm_fpp_ast.fpp_ast.ComponentKind.QUEUED,
+        """Whether this instance has a thread of its own that runs its async
+        handlers. Only an active component does; a queued component has a queue
+        but no thread - its async handlers run on whatever thread pumps the queue
+        (see TopologyGraph.pump_threads)."""
+        return self.kind == fpm_fpp_ast.fpp_ast.ComponentKind.ACTIVE
+
+    @property
+    def is_queued(self) -> bool:
+        """A queued component: a message queue but no thread of its own."""
+        return self.kind == fpm_fpp_ast.fpp_ast.ComponentKind.QUEUED
+
+    def declared_channels(self) -> List[str]:
+        """Telemetry channel names this component declares in FPP.
+
+        Each generates tlmWrite_<name>; one no handler ever calls is dead
+        telemetry (ground sees a value that never updates). Names match the C++
+        helper suffix, so they compare directly against the extractor's writes.
+        """
+        return sorted(
+            str(channel.get_name())
+            for channel in self.ci.component.tlm_channel_map.values()
+        )
+
+    def declared_events(self) -> List[str]:
+        """Event names this component declares in FPP.
+
+        Each generates log_<severity>_<name>; one no handler ever logs is dead -
+        the event can never fire.
+        """
+        return sorted(
+            str(event.get_name())
+            for event in self.ci.component.event_map.values()
         )
 
     def guarded_entries(self) -> List[str]:
@@ -319,6 +347,7 @@ class TopologyGraph:
         self._origins_computed = False
         self._connected: Optional[Set[str]] = None
         self._trampolines: Dict[str, Set[str]] = {}
+        self._pump_threads: Dict[str, Set[str]] = {}
 
     # ------------------------------------------------------------------
     # Model loading
@@ -794,14 +823,16 @@ class TopologyGraph:
     def _compute_thread_origins(self) -> None:
         """Label every input port with the thread origins that can invoke it.
 
-        An origin is a real thread of control: an active or queued instance
-        whose handlers run off its own queue; a thread a component spawns itself
-        in C++ via Os::Task (a driver's read/reconnect loop - not in the FPP
-        model, recovered from the call graph); or a cycle source (Svc::LinuxTimer,
-        a block driver) whose output port is driven by a loop main() runs rather
-        than by any input handler. Origins propagate along synchronous and guarded
-        hops and stop at async hops, because crossing an async port hands the work
-        to the target's own thread.
+        An origin is a real thread of control: an active instance whose handlers
+        run off its own thread; a thread a component spawns itself in C++ via
+        Os::Task (a driver's read/reconnect loop - not in the FPP model, recovered
+        from the call graph); or a cycle source (Svc::LinuxTimer, a block driver)
+        whose output port is driven by a loop main() runs rather than by any input
+        handler. A queued component has no thread of its own, so its async handlers
+        take their origin from whatever thread pumps its queue (a second pass,
+        after those pump ports have been attributed). Origins propagate along
+        synchronous and guarded hops and stop at async hops, because crossing an
+        async port hands the work to the target's own thread (or its queue).
 
         Unconnected ports are deliberately *not* treated as threads: an
         unconnected getter is dead or pulled by reference, not an independent
@@ -830,6 +861,57 @@ class TopologyGraph:
 
         for label, start, kind in origins:
             self._propagate_origin(label, start, kind)
+
+        # Second pass: a queued component has no thread of its own - its async
+        # handlers run on whatever thread pumps its queue. Pass 1 has attributed
+        # the pump ports (a Sched port a rate group drives), so seed each queued
+        # instance's async handlers with those pump threads and flood onward.
+        for label, start, kind in self._queued_pump_origins():
+            self._propagate_origin(label, start, kind)
+
+    def _queued_pump_origins(self) -> List[Tuple[str, PortKey, SyncKind]]:
+        """Origins for a queued component's async handlers: the thread(s) that
+        pump its queue, seeded at each of its async input ports."""
+        origins: List[Tuple[str, PortKey, SyncKind]] = []
+        for name, info in self.instances.items():
+            if not info.is_queued:
+                continue
+            pumps = self.pump_threads(name)
+            if not pumps:
+                continue
+            for port_name, kinds in info.input_ports.items():
+                if SyncKind.ASYNC not in kinds:
+                    continue
+                origins.extend(
+                    (origin, PortKey(name, port_name), SyncKind.ASYNC)
+                    for origin in pumps
+                )
+        return origins
+
+    def pump_threads(self, instance: str) -> Set[str]:
+        """Real thread origins that pump a queued instance's queue - those
+        reaching a handler that drains it (doDispatch / dispatchCurrentMessages).
+        Its async handlers run on these threads, not a phantom own thread."""
+        if instance in self._pump_threads:
+            return self._pump_threads[instance]
+        info = self.instances.get(instance)
+        threads: Set[str] = set()
+        if info is not None:
+            for port, kinds in info.input_ports.items():
+                entries = {
+                    entry for kind in kinds for entry in info.flow_entries(port, kind)
+                }
+                if any(
+                    self.flow.handler_pumps_queue(info.component_name, entry)
+                    for entry in entries
+                ):
+                    threads |= {
+                        t
+                        for t in self.threads_reaching(PortKey(instance, port))
+                        if t.startswith(THREAD_ORIGIN_PREFIX)
+                    }
+        self._pump_threads[instance] = threads
+        return threads
 
     def _propagate_origin(
         self, origin: str, start_port: PortKey, start_kind: SyncKind

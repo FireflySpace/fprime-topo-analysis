@@ -40,7 +40,9 @@ from typing import Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # v2 adds per-component `tasks` (Os::Task threads a component spawns itself).
-FLOW_FORMAT_VERSION = 2
+# v3 adds per-handler `input_asserts` (FW_ASSERT sites tainted by a handler arg).
+# v4 adds per-handler `tlm_writes`/`events_emitted` (declared-but-dead detection).
+FLOW_FORMAT_VERSION = 4
 
 
 # F' implementation classes do not have to match the FPP component name. The
@@ -221,6 +223,26 @@ class PortFlowMap:
         if record is None:
             return []
         return list(record.get(name, []))
+
+    def component_facet(self, component: str, name: str) -> List[str]:
+        """A whole-component recorded fact, aggregated across every method of the
+        component (not one handler): ``tlm_writes`` and ``events_emitted``.
+
+        Telemetry and events are often emitted from lifecycle hooks that are not
+        port handlers, so "is this channel written anywhere in the component" is
+        a component-level question, not a per-handler one. An absent facet is an
+        empty list, so the caller degrades to finding nothing rather than failing.
+        """
+        record = self._component_record(component)
+        if record is None:
+            return []
+        return list(record.get(name, []))
+
+    def handler_pumps_queue(self, component: str, entry: str) -> bool:
+        """Whether this handler drains the message queue (doDispatch /
+        dispatchCurrentMessages) - i.e. it is a queued component's pump."""
+        record = self._lookup(component, entry)
+        return bool(record and record.get("pumps_queue", False))
 
     def summary(self) -> str:
         """One-line description of how much precision was available"""

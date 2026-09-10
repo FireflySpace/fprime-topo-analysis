@@ -7,6 +7,13 @@ namespace Os {
 class Mutex {};  // stand-in: only its type spelling matters to the extractor
 }  // namespace Os
 
+namespace Utils {
+template <typename T>
+class Atomic {  // stand-in wrapper: only its "Atomic<...>" spelling matters
+    T m_v;
+};
+}  // namespace Utils
+
 namespace RegTest {
 
 class SelfSyncComponentBase {
@@ -18,6 +25,15 @@ class SelfSyncComponentBase {
         Os::Mutex mutex;
         int value;
     } m_guarded;
+    // A named type whose mutable state is an atomic; the rest is set once. A
+    // member of it self-synchronizes on access just like the mutex-packaging
+    // struct - this is the ConfigHelper-with-atomic-index shape.
+    struct AtomicPacked {
+        Utils::Atomic<int> count;
+        int label;
+    };
+    AtomicPacked m_atomicPackedA;
+    AtomicPacked m_atomicPackedB;
     int m_plain;  // an ordinary racy field
 };
 

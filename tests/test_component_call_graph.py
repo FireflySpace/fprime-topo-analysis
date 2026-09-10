@@ -290,6 +290,18 @@ def test_self_synchronized_struct_member_is_not_a_race_field(flow_map_builder):
     assert not any("m_guarded" in member or "value" in member for member in written)
 
 
+def test_atomic_packaging_struct_member_is_not_a_race_field(flow_map_builder):
+    """A member whose type packages an atomic (its mutable state is atomic, the
+    rest set-once) self-synchronizes on access just like a mutex-packaging struct,
+    so it is excluded from both reads and writes - the ConfigHelper-with-atomic
+    shape. The ordinary field is still recorded."""
+    handlers = handlers_of(flow_map_builder("SelfSyncField.cpp"), "RegTest::SelfSync")
+    touched = handlers["writeIn"]["fields_written"] + handlers["writeIn"]["fields_read"]
+
+    assert any(member.endswith("::m_plain") for member in touched)
+    assert not any("m_atomicPacked" in member for member in touched)
+
+
 def test_internal_interface_dispatch_is_recorded(flow_map_builder):
     """A sync handler that hands work to its own internal queued port
     (<port>_internalInterfaceInvoke) records that dispatch, so the analyzer can
@@ -302,6 +314,16 @@ def test_internal_interface_dispatch_is_recorded(flow_map_builder):
     assert "out" in handlers["cycleInInternal"]["ports"]
 
 
+def test_queue_pump_handler_is_detected(flow_map_builder):
+    """A handler that drains the queue (doDispatch), even through a helper, is
+    flagged pumps_queue - that is how a queued component's async handlers get a
+    thread. A plain async handler that does not pump is not flagged."""
+    handlers = handlers_of(flow_map_builder("QueuePump.cpp"), "RegTest::QueuePump")
+
+    assert handlers["schedIn"]["pumps_queue"] is True
+    assert handlers["dataIn"]["pumps_queue"] is False
+
+
 def test_command_handlers_are_keyed_separately(flow_map_builder):
     """Command handlers are keyed cmd:<MNEMONIC>, since kind is per command"""
     flow_map = flow_map_builder("TestComponentBaseStub.cpp", "TestThing.cpp")
@@ -309,6 +331,66 @@ def test_command_handlers_are_keyed_separately(flow_map_builder):
 
     assert "cmd:NOOP" in handlers
     assert handlers["cmd:NOOP"]["ports"] == ["eventOut"]
+
+
+def test_input_tainted_asserts_are_flagged(flow_map_builder):
+    """A FW_ASSERT whose condition references a handler argument is recorded, with
+    the argument(s) it depends on - the assert an external input can trip."""
+    handlers = handlers_of(flow_map_builder("AssertTaint.cpp"), "RegTest::AssertTaint")
+
+    cmd = handlers["cmd:RESET_MONITOR"]["input_asserts"]
+    assert len(cmd) == 1
+    # The condition is captured without the trailing printf-style macro value.
+    assert cmd[0]["cond"] == "monitorId < m_limit"
+    assert cmd[0]["params"] == ["monitorId"]
+    assert cmd[0]["line"] > 0
+
+    # A buffer/byte-stream parameter referenced directly is also taint; getSize()'s
+    # own parentheses must not truncate the captured condition.
+    data = handlers["dataIn"]["input_asserts"]
+    assert len(data) == 1
+    assert data[0]["params"] == ["recvBuffer"]
+    assert data[0]["cond"] == "recvBuffer.getSize() > 0"
+
+
+def test_constant_and_framework_asserts_are_not_flagged(flow_map_builder):
+    """An assert on a member/constant, or on a framework arg (portNum, the
+    topology port index), is not external-input taint and is not recorded."""
+    handlers = handlers_of(flow_map_builder("AssertTaint.cpp"), "RegTest::AssertTaint")
+
+    assert handlers["schedIn"]["input_asserts"] == []
+
+
+def test_telemetry_writes_and_events_emitted_are_captured(flow_map_builder):
+    """A handler records the telemetry channels it writes and the events it emits
+    by name, unioned across the call closure (a channel written only in a helper
+    still counts). The severity is matched against the known set, so a WARNING_HI
+    event is named "Fired", not "HI_Fired" - the name the dead-event check
+    compares against the FPP declaration."""
+    handlers = handlers_of(
+        flow_map_builder("DeadTelemetry.cpp"), "RegTest::DeadTelemetry"
+    )
+    update = handlers["updateIn"]
+
+    assert set(update["tlm_writes"]) == {"Alive", "ViaHelper"}
+    assert "Dead" not in update["tlm_writes"]
+    assert set(update["events_emitted"]) == {"Fired"}
+    assert "NeverFires" not in update["events_emitted"]
+
+
+def test_component_aggregate_includes_writes_from_non_handler_methods(flow_map_builder):
+    """Telemetry/events emitted from a lifecycle hook (parametersLoaded) reach no
+    port handler, so they must show up in the component-level aggregate the
+    dead-telemetry check uses - otherwise a live channel would be called dead.
+    The declared-but-never-written channel/event stay out of the aggregate."""
+    component = flow_map_builder("DeadTelemetry.cpp")["components"][
+        "RegTest::DeadTelemetry"
+    ]
+
+    assert set(component["tlm_writes"]) == {"Alive", "ViaHelper", "FromLifecycle"}
+    assert set(component["events_emitted"]) == {"Fired", "LifecycleEvent"}
+    assert "Dead" not in component["tlm_writes"]
+    assert "NeverFires" not in component["events_emitted"]
 
 
 # ----------------------------------------------------------------------

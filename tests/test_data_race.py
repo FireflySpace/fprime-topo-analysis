@@ -7,8 +7,6 @@ access pattern is safe, so the check does not drift into reporting them.
 """
 
 from fprime_topology_analysis.checks import (
-    DUAL_WRITER,
-    TORN_READ,
     DataRace,
     MemberAccess,
     Severity,
@@ -69,8 +67,9 @@ def test_write_from_two_threads_is_a_race():
     assert finding is not None
     assert finding.severity == Severity.WARNING
     assert finding.subject == "inst.m_injectError"
-    # The evidence names the threads (unwrapped), which is the question answered
-    assert finding.evidence[0] == "threads reaching this member: driver, inst"
+    # The evidence names the threads (unwrapped); the instance's own thread shows
+    # as "self" rather than repeating the instance name.
+    assert finding.evidence[0] == "threads reaching this member: driver, self"
 
 
 def test_command_registration_write_is_not_a_race():
@@ -133,23 +132,26 @@ def test_unattributed_caller_is_not_a_second_thread():
     assert DataRace().classify("inst", "C::m_v", accesses) is None
 
 
-def test_findings_are_tagged_dual_writer_or_torn_read():
-    """The triage kind: two unsynchronized writers can lose an update; a lone
-    (or guarded) writer with an unsynchronized reader can be read torn/stale."""
-    dual = [
+def test_finding_lists_writers_and_readers_with_their_threads():
+    """No kind split - just who accesses the member, grouped writers vs readers,
+    each with the threads that reach it."""
+    accesses = [
         MemberAccess("a", SyncKind.SYNC, frozenset({"<thread:x>"}), True),
-        MemberAccess("b", SyncKind.SYNC, frozenset({"<thread:y>"}), True),
+        MemberAccess("b", SyncKind.SYNC, frozenset({"<thread:y>"}), False),
     ]
-    torn = [
-        MemberAccess("w", SyncKind.GUARDED, frozenset({"<thread:x>"}), True),
-        MemberAccess("r", SyncKind.SYNC, frozenset({"<thread:y>"}), False),
-    ]
-    assert DataRace().classify("i", "C::m", dual).category == DUAL_WRITER
-    assert DataRace().classify("i", "C::m", torn).category == TORN_READ
+    finding = DataRace().classify("i", "C::m", accesses)
+
+    assert finding is not None
+    assert finding.category is None
+    assert "writers:" in finding.evidence
+    assert "readers:" in finding.evidence
+    assert any("a [sync] - x" in line for line in finding.evidence)
+    assert any("b [sync] - y" in line for line in finding.evidence)
 
 
-def test_guarded_write_with_unguarded_read_is_informational():
-    """A guarded writer and an unguarded reader is weaker than a write race"""
+def test_guarded_write_with_unguarded_read_is_still_a_race():
+    """A guarded writer and an unguarded reader is unsynchronized shared state -
+    the reader can see a partial value - so it is still reported (as a warning)."""
     accesses = [
         MemberAccess("reg", SyncKind.GUARDED, frozenset({"<thread:x>"}), True),
         MemberAccess("run", SyncKind.ASYNC, frozenset({"<thread:y>"}), False),
@@ -157,7 +159,7 @@ def test_guarded_write_with_unguarded_read_is_informational():
     finding = DataRace().classify("inst", "C::m_table", accesses)
 
     assert finding is not None
-    assert finding.severity == Severity.INFO
+    assert finding.severity == Severity.WARNING
 
 
 def test_real_ref_race_is_found(model_builder):
@@ -169,3 +171,66 @@ def test_real_ref_race_is_found(model_builder):
 
     for finding in findings:
         assert finding.evidence[0].startswith("threads reaching this member")
+
+
+def _handler(ports, **extra):
+    return {"opaque": False, "ports": ports, **extra}
+
+
+def test_queued_component_runs_async_handlers_on_its_pump_thread(model_builder):
+    """A queued component has no thread of its own. Its queue-draining sched
+    handler and its async data handler both run on the thread that pumps it (the
+    rate group), so a member both write is not a two-thread race. An active
+    component of the same shape runs its async handler on its own thread, so the
+    same member there IS a race - proving this is the queued fix, not a blanket
+    suppression."""
+    flow = PortFlowMap(
+        {
+            "version": 2,
+            "components": {
+                "QP::RateGroup": {
+                    "handlers": {"run": _handler(["sched", "data"])},
+                },
+                "QP::Worker": {
+                    "handlers": {
+                        # schedIn drains the queue and bumps the same counter the
+                        # async handler writes - the old false-positive shape.
+                        "schedIn": _handler(
+                            [],
+                            fields_written=["QP::Worker::m_count"],
+                            pumps_queue=True,
+                        ),
+                        "dataIn": _handler([], fields_written=["QP::Worker::m_count"]),
+                    },
+                },
+                "QP::ActiveWorker": {
+                    "handlers": {
+                        "schedIn": _handler(
+                            [], fields_written=["QP::ActiveWorker::m_count"]
+                        ),
+                        "dataIn": _handler(
+                            [], fields_written=["QP::ActiveWorker::m_count"]
+                        ),
+                    },
+                },
+            },
+        }
+    )
+    graph = TopologyGraph(model_builder("queued_pump"), flow=flow).load()
+
+    names = set(graph.instances)
+    worker = next(n for n in names if n.rpartition(".")[2] == "worker")
+    active = next(n for n in names if n.rpartition(".")[2] == "activeWorker")
+    rg = next(n for n in names if n.rpartition(".")[2] == "rg")
+
+    # The queued worker's async handlers are attributed to the pump thread, which
+    # is the rate group's - never a phantom <thread:worker>.
+    assert graph.pump_threads(worker) == {f"<thread:{rg}>"}
+
+    raced = {
+        f.subject.rpartition(".")[0]
+        for f in DataRace().run(graph)
+        if f.subject.endswith(".m_count")
+    }
+    assert worker not in raced  # both handlers on the rate group thread
+    assert active in raced  # dataIn on its own thread, schedIn on the rate group

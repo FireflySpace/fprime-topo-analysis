@@ -54,7 +54,9 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 # v2 adds per-component `tasks` (Os::Task threads a component spawns itself).
-FLOW_FORMAT_VERSION = 2
+# v3 adds per-handler `input_asserts` (FW_ASSERT sites tainted by a handler arg).
+# v4 adds per-handler `tlm_writes`/`events_emitted` (declared-but-dead detection).
+FLOW_FORMAT_VERSION = 4
 UNIT_CACHE_VERSION = 2
 
 # Generated naming conventions used to recognize port invocations
@@ -63,8 +65,26 @@ OUTPUT_INVOKER_RE = re.compile(r"^(?P<port>\w+)_out$")
 # Guard a handler uses before invoking an optional output port. Calling an
 # unconnected output port asserts, so a guarded call is not a defect.
 IS_CONNECTED_RE = re.compile(r"^isConnected_(?P<port>\w+)_OutputPort$")
-# Generated event helpers, which name the severity they log at
-EVENT_HELPER_RE = re.compile(r"^log_(?P<severity>[A-Z_]+?)_(?P<event>\w+)$")
+# Generated event helpers name both the severity they log at and the event.
+# Match the severity against the known set (not a greedy [A-Z_]+): otherwise a
+# WARNING_HI event is split as severity "WARNING", event "HI_<name>", so the
+# event name - which the dead-event check compares against the FPP declaration -
+# would be wrong. Order does not matter here: no severity is a prefix of another.
+EVENT_SEVERITIES = (
+    "ACTIVITY_HI",
+    "ACTIVITY_LO",
+    "WARNING_HI",
+    "WARNING_LO",
+    "COMMAND",
+    "DIAGNOSTIC",
+    "FATAL",
+)
+EVENT_HELPER_RE = re.compile(
+    r"^log_(?P<severity>" + "|".join(EVENT_SEVERITIES) + r")_(?P<event>\w+)$"
+)
+# Generated telemetry helper: tlmWrite_<Channel>. A declared channel no handler
+# ever writes is dead telemetry (ground sees a value that never updates).
+TLM_WRITE_RE = re.compile(r"^tlmWrite_(?P<channel>\w+)$")
 # A handler that trampolines onto its own thread: it hands work to one of the
 # component's internal (queued) ports via <port>_internalInterfaceInvoke. The
 # sync handler and the internal handler then run the same body on different
@@ -112,6 +132,87 @@ ATOMIC_TYPE_PATTERNS = tuple(
 # Assignment forms that make the left hand side a write
 ASSIGN_TOKEN = "="
 INCREMENT_TOKENS = {"++", "--"}
+
+# FW_ASSERT and its FW_ASSERT_* variants. In F' a tripped assert aborts, which
+# on flight hardware means FATAL and a reboot, so an assert whose condition an
+# external input can falsify is an availability (DoS) hazard. FW_ASSERT is a
+# macro: its condition is not a resolvable AST node (it expands into a ternary
+# and a call), so the condition is recovered from the handler's own source text
+# rather than the AST. The trailing '(' anchors the argument list.
+ASSERT_MACRO_RE = re.compile(r"\bFW_ASSERT\w*\s*\(")
+# Leading handler parameters the framework supplies, not external input: opCode
+# and cmdSeq frame every command (validated by the dispatcher), portNum is the
+# topology port index (bounded by wiring, not attacker-controlled). An assert on
+# one of these is not an external-input DoS, so they do not count as taint.
+FRAMEWORK_PARAMS = frozenset({"opCode", "cmdSeq", "portNum"})
+
+
+def _collapse_whitespace(text: str) -> str:
+    """Condition text as one readable line (a multi-line macro arg is common)."""
+    return " ".join(text.split())
+
+
+def _merge_input_asserts(existing: List[dict], extra: List[dict]) -> List[dict]:
+    """Union two input-assert lists, deduped by (line, cond) and sorted.
+
+    Used when a handler is defined in both the base and the implementation; the
+    dicts are unhashable, so this cannot go through the set union the other
+    (list-of-string) facets use.
+    """
+    merged: Dict[Tuple[int, str], dict] = {
+        (item["line"], item["cond"]): item for item in [*existing, *extra]
+    }
+    return [merged[key] for key in sorted(merged)]
+
+
+def _skip_string_literal(text: str, index: int) -> int:
+    """Index just past a string/char literal opening at ``index``.
+
+    Skips escaped quotes so a ``,`` or ``)`` inside a literal does not end the
+    macro argument early. Best-effort: raw strings/UDLs are rare in an assert
+    condition, so plain quoting is enough.
+    """
+    quote = text[index]
+    index += 1
+    length = len(text)
+    while index < length:
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == quote:
+            return index + 1
+        index += 1
+    return index
+
+
+def _first_macro_arg(text: str, open_index: int) -> Optional[str]:
+    """The first macro argument - the asserted condition - as source text.
+
+    ``open_index`` is the offset of the ``(`` after the macro name. The argument
+    ends at the first top-level ``,`` (FW_ASSERT takes optional extra values) or
+    at the matching ``)``. Tracks (), [] and {} nesting so a comma inside a
+    nested call or list does not split it, and skips string/char literals.
+    Returns None when the parentheses do not balance (a truncated extent).
+    """
+    depth = 0
+    index = open_index
+    length = len(text)
+    start = open_index + 1
+    while index < length:
+        char = text[index]
+        if char in "\"'":
+            index = _skip_string_literal(text, index)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index]
+        elif char == "," and depth == 1:
+            return text[start:index]
+        index += 1
+    return None
 
 # A GCC compile database carries warning flags libclang does not recognize
 # (e.g. -Wno-stringop-overflow, -Wno-maybe-uninitialized), and -Werror turns the
@@ -239,6 +340,12 @@ class MethodInfo:
     fields_written: Set[str] = field(default_factory=set)
     # Event severities emitted directly, e.g. WARNING_HI
     event_severities: Set[str] = field(default_factory=set)
+    # Telemetry channel names written directly via tlmWrite_<Channel>, and event
+    # names emitted via log_<severity>_<Event>. The model gives the *declared*
+    # set; a declared name absent from the union across the whole component is
+    # dead - never populated, so ground never sees it.
+    tlm_writes: Set[str] = field(default_factory=set)
+    events_emitted: Set[str] = field(default_factory=set)
     # Lock-typed members this body touches, i.e. explicit synchronization
     locks_touched: Set[str] = field(default_factory=set)
     # (class, method) routines this body hands to Os::Task - each is a thread
@@ -247,6 +354,17 @@ class MethodInfo:
     # Internal (queued) ports this body dispatches to via
     # <port>_internalInterfaceInvoke - a self thread-hop onto the own thread.
     internal_dispatches: Set[str] = field(default_factory=set)
+    # True when this body drains the message queue (doDispatch /
+    # dispatchCurrentMessages) - it is the pump for a queued component, so the
+    # thread that reaches it runs that component's async handlers.
+    pumps_queue: bool = False
+    # FW_ASSERT sites in this body whose condition references one of the
+    # handler's own parameters (a command arg, a Fw::Buffer, an index/size) -
+    # so an external input can trip the assert and reset the FSW. Each entry is
+    # {"file", "line", "cond", "params"}. v1 taint is a *direct* parameter
+    # reference only: dataflow through locals (frameSize = scanPos + 1) is not
+    # tracked, so a buffer-derived assert can be missed - see the analyzer.
+    input_asserts: List[dict] = field(default_factory=list)
     # True when this body contains a call libclang could not resolve
     opaque: bool = False
 
@@ -396,9 +514,15 @@ class CallGraphExtractor:
             "fields_read": sorted(method.fields_read),
             "fields_written": sorted(method.fields_written),
             "event_severities": sorted(method.event_severities),
+            "tlm_writes": sorted(method.tlm_writes),
+            "events_emitted": sorted(method.events_emitted),
             "locks_touched": sorted(method.locks_touched),
             "tasks_started": [list(t) for t in sorted(method.tasks_started)],
             "internal_dispatches": sorted(method.internal_dispatches),
+            "pumps_queue": method.pumps_queue,
+            "input_asserts": sorted(
+                method.input_asserts, key=lambda a: (a["line"], a["cond"])
+            ),
             "opaque": method.opaque,
         }
 
@@ -414,9 +538,13 @@ class CallGraphExtractor:
             fields_read=set(data["fields_read"]),
             fields_written=set(data["fields_written"]),
             event_severities=set(data["event_severities"]),
+            tlm_writes=set(data.get("tlm_writes", [])),
+            events_emitted=set(data.get("events_emitted", [])),
             locks_touched=set(data["locks_touched"]),
             tasks_started={tuple(t) for t in data.get("tasks_started", [])},
             internal_dispatches=set(data.get("internal_dispatches", [])),
+            pumps_queue=data.get("pumps_queue", False),
+            input_asserts=list(data.get("input_asserts", [])),
             opaque=data["opaque"],
         )
 
@@ -976,9 +1104,17 @@ class CallGraphExtractor:
             )
         return False
 
-    def _decl_packages_lock(self, decl) -> bool:
-        """Whether a struct/class/union declaration has an Os::Mutex (etc.) field
-        - i.e. it packages its own lock and self-synchronizes on access."""
+    def _decl_packages_sync(self, decl) -> bool:
+        """Whether a struct/class/union declaration has a field that is itself a
+        synchronization primitive - an Os::Mutex (etc.) or a std::atomic / atomic
+        wrapper. Either way the type carries its own guard for that field, so a
+        member of it self-synchronizes on access (the guard travels with the data)
+        just like a bare atomic, and is not a data-race field.
+
+        This is the same one-field heuristic as the mutex case: it does not prove
+        the packaged guard covers every sibling field, but a type built around a
+        mutex or atomic exists precisely to localize that guard (the common F'
+        idiom - LockFreeLatest, an atomic config index, a mutex-packaging struct)."""
         cindex = self._cindex
         with suppress(AttributeError, ValueError):
             if decl is None or decl.kind not in (
@@ -993,14 +1129,16 @@ class CallGraphExtractor:
                 field_type = field.type.spelling or ""
                 if any(pattern.search(field_type) for pattern in LOCK_TYPE_PATTERNS):
                     return True
+                if any(pattern.search(field_type) for pattern in ATOMIC_TYPE_PATTERNS):
+                    return True
         return False
 
-    def _type_packages_lock(self, member_type) -> bool:
-        """Whether a member's type packages its own lock (a struct with a mutex
-        field). Such a member self-synchronizes on every access (the mutex
-        travels with the data), so, like an atomic, it is not a data-race field."""
+    def _type_packages_sync(self, member_type) -> bool:
+        """Whether a member's type packages its own synchronization (a struct with
+        a mutex or atomic field). Such a member self-synchronizes on every access,
+        so, like a bare atomic, it is not a data-race field."""
         with suppress(AttributeError, ValueError):
-            return self._decl_packages_lock(member_type.get_canonical().get_declaration())
+            return self._decl_packages_sync(member_type.get_canonical().get_declaration())
         return False
 
     def _scan_member_ref(
@@ -1045,9 +1183,10 @@ class CallGraphExtractor:
             # data-race field. (This is the common way to localize a guard - drop
             # the mutex, make the field atomic - so it must not be flagged.)
             return None
-        if self._type_packages_lock(referenced.type):
-            # A member whose type embeds its own mutex (a struct locked on every
-            # access) is self-synchronized just as an atomic is.
+        if self._type_packages_sync(referenced.type):
+            # A member whose type embeds its own mutex or atomic (a struct that
+            # carries its own guard, locked/atomic on every access) is self-
+            # synchronized just as a bare atomic member is.
             return None
         return qualified
 
@@ -1078,6 +1217,68 @@ class CallGraphExtractor:
                 if key is not None:
                     info.tasks_started.add(key)
                     return
+
+    def _handler_param_names(self, method_cursor) -> List[str]:
+        """The enclosing handler's own parameter names, framework args dropped.
+
+        These are the external-input surface: a command arg, a Fw::Buffer, an
+        index/size. An assert whose condition names one of them is trippable by
+        that input. opCode/cmdSeq/portNum are supplied by the framework, not the
+        external source, so they are excluded (see FRAMEWORK_PARAMS).
+        """
+        cindex = self._cindex
+        return [
+            arg.spelling
+            for arg in method_cursor.get_arguments()
+            if arg.kind == cindex.CursorKind.PARM_DECL
+            and arg.spelling
+            and arg.spelling not in FRAMEWORK_PARAMS
+        ]
+
+    def _scan_asserts(self, method_cursor, info: MethodInfo) -> None:
+        """Record FW_ASSERT sites whose condition references a handler parameter.
+
+        Scans only this body's own source extent, so the condition is the one
+        the handler wrote (not an assert nested in a helper), and taint is a
+        direct parameter reference. Whole-word matching keeps a parameter named
+        ``id`` from matching ``valid`` etc. Non-tainted asserts (on a constant or
+        a member only) are deliberately not recorded, so the facet is exactly
+        the input-trippable ones.
+        """
+        location = method_cursor.extent.start
+        if location is None or location.file is None:
+            return
+        source = self._source_text(location.file.name)
+        if not source:
+            return
+        params = self._handler_param_names(method_cursor)
+        if not params:
+            return
+
+        start = method_cursor.extent.start.offset
+        end = method_cursor.extent.end.offset
+        body = source[start:end]
+        param_matchers = [
+            (name, re.compile(rf"\b{re.escape(name)}\b")) for name in params
+        ]
+        for match in ASSERT_MACRO_RE.finditer(body):
+            condition = _first_macro_arg(body, match.end() - 1)
+            if condition is None:
+                continue
+            referenced = sorted(
+                name for name, matcher in param_matchers if matcher.search(condition)
+            )
+            if not referenced:
+                continue
+            line = source.count("\n", 0, start + match.start()) + 1
+            info.input_asserts.append(
+                {
+                    "file": location.file.name,
+                    "line": line,
+                    "cond": _collapse_whitespace(condition),
+                    "params": referenced,
+                }
+            )
 
     def _scan_call(
         self, node, info: MethodInfo, port_refs: List[Tuple[int, str]]
@@ -1113,17 +1314,27 @@ class CallGraphExtractor:
         # resolution working even when the generated *ComponentAc.cpp is not
         # part of the compilation database.
         name = referenced.spelling or ""
+        # Draining the queue marks this body as the component's pump: whatever
+        # thread invokes it runs the queued component's async handlers.
+        if name in ("doDispatch", "dispatchCurrentMessages"):
+            info.pumps_queue = True
         for pattern, group, target in (
             (OUTPUT_INVOKER_RE, "port", info.ports),
             (IS_CONNECTED_RE, "port", info.guarded_ports),
-            (EVENT_HELPER_RE, "severity", info.event_severities),
             (INTERNAL_INVOKER_RE, "port", info.internal_dispatches),
+            (TLM_WRITE_RE, "channel", info.tlm_writes),
         ):
             match = pattern.match(name)
             if match:
                 target.add(match.group(group))
                 if pattern is OUTPUT_INVOKER_RE:
                     port_refs.append((node.extent.start.offset, match.group(group)))
+        # An event helper names both the severity and the event: record both, so
+        # the severity feeds the FATAL-path check and the name the dead-event one.
+        event_match = EVENT_HELPER_RE.match(name)
+        if event_match:
+            info.event_severities.add(event_match.group("severity"))
+            info.events_emitted.add(event_match.group("event"))
 
     def _conditional_extent(self, node, children) -> Optional[Tuple[int, int]]:
         """Extent of a construct whose body runs conditionally, or None.
@@ -1223,6 +1434,8 @@ class CallGraphExtractor:
             if not any(start <= offset < end for start, end in conditional_ranges):
                 info.unconditional_ports.add(port)
 
+        self._scan_asserts(method_cursor, info)
+
     def _resolve(self, key: Tuple[str, str], owned: Optional[Set[str]] = None):
         """Transitively resolve one handler to what it reaches.
 
@@ -1240,7 +1453,10 @@ class CallGraphExtractor:
         writes: Set[str] = set()
         locks: Set[str] = set()
         severities: Set[str] = set()
+        tlm: Set[str] = set()
+        events: Set[str] = set()
         dispatches: Set[str] = set()
+        pumps = False
         opaque = False
         seen: Set[Tuple[str, str]] = set()
         stack = [key]
@@ -1264,7 +1480,10 @@ class CallGraphExtractor:
             writes |= info.fields_written
             locks |= info.locks_touched
             severities |= info.event_severities
+            tlm |= info.tlm_writes
+            events |= info.events_emitted
             dispatches |= info.internal_dispatches
+            pumps = pumps or info.pumps_queue
             opaque = opaque or info.opaque
             stack.extend(info.calls - seen)
             # Virtual dispatch: a call resolved to a base (SocketComponentHelper::
@@ -1292,7 +1511,20 @@ class CallGraphExtractor:
             "fields_read": sorted(reads - writes),
             "locks_taken": sorted(locks),
             "event_severities": sorted(severities),
+            # Aggregated across the whole call closure (like ports), so a channel
+            # written only in a helper counts as written for the handler.
+            "tlm_writes": sorted(tlm),
+            "events_emitted": sorted(events),
             "internal_dispatches": sorted(dispatches),
+            "pumps_queue": pumps,
+            # An input-tainted assert references the handler's own parameters, so
+            # only the root body can hold one - the same restriction as
+            # unconditional_ports, and it keeps the taint direct.
+            "input_asserts": (
+                sorted(root.input_asserts, key=lambda a: (a["line"], a["cond"]))
+                if root
+                else []
+            ),
         }
         return ports, opaque, len(seen), extra
 
@@ -1356,7 +1588,18 @@ class CallGraphExtractor:
                 existing["opaque"] = existing["opaque"] or opaque
                 existing["functions_visited"] += visited
                 for facet, values in extra.items():
-                    existing[facet] = sorted(set(existing.get(facet, [])) | set(values))
+                    if isinstance(values, bool):
+                        # pumps_queue: any body that pumps makes the handler pump.
+                        existing[facet] = bool(existing.get(facet, False)) or values
+                    elif facet == "input_asserts":
+                        # A list of dicts is unhashable; dedup by (line, cond).
+                        existing[facet] = _merge_input_asserts(
+                            existing.get(facet, []), values
+                        )
+                    else:
+                        existing[facet] = sorted(
+                            set(existing.get(facet, [])) | set(values)
+                        )
 
             logger.debug(
                 f"  {component}.{entry} -> {sorted(ports)}"
@@ -1364,6 +1607,7 @@ class CallGraphExtractor:
             )
 
         self._attach_tasks(components)
+        self._attach_emitted_telemetry(components)
 
         return {
             "version": FLOW_FORMAT_VERSION,
@@ -1374,6 +1618,51 @@ class CallGraphExtractor:
             "not_generated": sorted(self.not_generated),
             "components": components,
         }
+
+    def _attach_emitted_telemetry(self, components: Dict[str, dict]) -> None:
+        """Per component, the telemetry channels written and events emitted
+        anywhere in its C++ - every method of its own classes, not only the
+        input-port handlers.
+
+        Telemetry and events are commonly emitted from lifecycle hooks the FPP
+        model generates - parametersLoaded, parameterUpdated - and the helpers
+        they call, none of which is a port handler. The dead-telemetry check asks
+        whether a channel is written *anywhere* in the component, so the union
+        spans every attributed method. tlmWrite_<Channel> and log_<sev>_<Event>
+        are always direct named calls, so this is complete even where a handler
+        is opaque (an unresolved call cannot hide a write in the same body).
+        A method in a shared mixin base attaches to every component that inherits
+        it, the same rule _attach_tasks uses."""
+        class_tlm: Dict[str, Set[str]] = {}
+        class_events: Dict[str, Set[str]] = {}
+        for (cls, _name), method in self.methods.items():
+            if method.tlm_writes:
+                class_tlm.setdefault(cls, set()).update(method.tlm_writes)
+            if method.events_emitted:
+                class_events.setdefault(cls, set()).update(method.events_emitted)
+        if not class_tlm and not class_events:
+            return
+
+        owned_by_component: Dict[str, Set[str]] = {}
+        for impl_cls, component in self.class_component.items():
+            owned_by_component.setdefault(component, set()).update(
+                {impl_cls} | self._transitive_bases(impl_cls)
+            )
+        # A handler attributed directly to a ComponentBase (the impl class was
+        # not parsed) still names its component; include that base's own class.
+        for component, entry in components.items():
+            owned_by_component.setdefault(component, set()).add(entry["class"])
+
+        for component, owned in owned_by_component.items():
+            tlm = set().union(*(class_tlm.get(c, set()) for c in owned), set())
+            events = set().union(*(class_events.get(c, set()) for c in owned), set())
+            if not tlm and not events:
+                continue
+            comp_entry = components.setdefault(
+                component, {"class": next(iter(owned)), "handlers": {}}
+            )
+            comp_entry["tlm_writes"] = sorted(tlm)
+            comp_entry["events_emitted"] = sorted(events)
 
     def _transitive_bases(self, root: str) -> Set[str]:
         """Every class ``root`` derives from, directly or indirectly."""
