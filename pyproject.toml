@@ -31,6 +31,7 @@ fprime-async-queue-analyzer = "fprime_topology_analysis.async_queue_analyzer:mai
 fprime-topology-checks = "fprime_topology_analysis.topology_checks:main"
 fprime-thread-reachability = "fprime_topology_analysis.thread_reachability:main"
 fprime-data-race-analyzer = "fprime_topology_analysis.data_race_analyzer:main"
+fprime-assert-analyzer = "fprime_topology_analysis.assert_analyzer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
