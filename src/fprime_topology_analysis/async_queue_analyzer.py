@@ -1048,13 +1048,9 @@ def rows_to_payload(rows: List[QueueGroup], include_rates: bool) -> List[Dict]:
     return payload
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Analyze async queue pressure across an F' topology, using the FPP "
-            "model for wiring and the C++ flow map for intra-component calls"
-        )
-    )
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register this analyzer's options on a parser (shared by the standalone
+    CLI and the ``fprime-lint async-queue`` subcommand)."""
     cli.add_topology_args(parser)
     parser.add_argument(
         "--rates",
@@ -1091,9 +1087,10 @@ def main() -> int:
     parser.add_argument(
         "--diagram-output", type=Path, default=None, help="Mermaid diagram output path"
     )
-    args = cli.parse_args(parser)
-    cli.configure_logging(args.verbose)
 
+
+def run(args) -> int:
+    """Run the async queue analysis from already-parsed arguments."""
     try:
         graph = cli.load_graph(args, cli.load_flow(args))
         artifacts = args.analysis_artifacts
@@ -1164,6 +1161,19 @@ def main() -> int:
 
     cli.write_or_print(rendered, args.output)
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Analyze async queue pressure across an F' topology, using the FPP "
+            "model for wiring and the C++ flow map for intra-component calls"
+        )
+    )
+    add_cli_arguments(parser)
+    args = cli.parse_args(parser)
+    cli.configure_logging(args.verbose)
+    return run(args)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,57 @@ The layering is deliberate:
 
 ## Tools
 
+### `fprime-lint` — the unified front door
+
+`fprime-lint` is one entry point over every analysis below. Use it two ways.
+
+**Aggregate** — run *all* finding-producing analyses over one graph load and get
+a single ranked report (ERROR > WARNING > INFO), grouped by analysis with a
+per-analysis count. The graph and C++ flow map are built **once** and shared by
+every analysis, so this is the cheap way to see everything at once:
+
+```bash
+fprime-lint MyDeployment --fail-on error      # aggregate (no subcommand)
+fprime-lint all MyDeployment                   # explicit alias for the aggregate
+```
+
+**Deep-dive** — a git-style subcommand delegates to one analyzer and preserves
+its full rich output (call chains, ABBA witnesses, mermaid, rate columns):
+
+```bash
+fprime-lint data-race MyDeployment --call-chains
+fprime-lint guarded-port MyDeployment --call-chains
+fprime-lint async-queue MyDeployment --rates
+fprime-lint assert MyDeployment
+fprime-lint check MyDeployment                 # the checks.py registry
+```
+
+Shared flags — the source-path positional plus `--deployment`, `-j`, `-v`,
+`--json`, and `--fail-on` — come from the same `cli.py` plumbing the standalone
+tools use, so they mean the same thing everywhere. The aggregate adds:
+
+* `--select <ids>` — a comma-list to run a subset (e.g.
+  `fprime-lint --select data-race,assert MyDeployment`). The ids are the
+  analysis ids `--list` prints.
+* `--list` — name the available analyses (id, one-line description, whether each
+  needs C++ flow) and the deep-dive subcommands.
+* `--json` — emit the merged findings as one JSON array on stdout, each entry
+  tagged with its `analysis`/`check` id, plus a per-analysis `summary`.
+* `--fail-on <severity>` — one exit-code gate over the **union**: the process
+  exits with the count of findings at or above that severity.
+
+The aggregate's uniform findings come from the `checks.py` registry directly.
+The three analyses whose native result is not a registry `Finding` —
+guarded-port deadlocks, async-queue priority inversions and re-queue drops, and
+tainted-assert reachability — are mapped into findings by small adapters so they
+rank and de-duplicate alongside the checks; their full detail stays in the
+matching deep-dive subcommand. Analyses that need C++ call flow are skipped with
+a note (not guessed) when it is unavailable, exactly as `fprime-topology-checks`
+does.
+
+The standalone `fprime-*-analyzer` / `fprime-topology-checks` entry points below
+remain for back-compat, but `fprime-lint` is the primary interface.
+
 ### Quick start
 
 Install the analyzer in your working environment. Each command accepts an
@@ -60,7 +111,8 @@ directory:
 
 ```bash
 cd MyProject/MyDeployment
-fprime-topology-checks
+fprime-lint                 # every analysis, one ranked report
+fprime-topology-checks      # or a single tool directly
 ```
 
 The same analysis can be launched from elsewhere by naming the source
@@ -89,9 +141,11 @@ Tab-completion, including `--deployment` names, is provided via
 [argcomplete](https://kislyuk.github.io/argcomplete/). Enable it per command:
 
 ```bash
+eval "$(register-python-argcomplete fprime-lint)"
 eval "$(register-python-argcomplete fprime-guarded-port-analyzer)"
 eval "$(register-python-argcomplete fprime-async-queue-analyzer)"
 eval "$(register-python-argcomplete fprime-topology-checks)"
+eval "$(register-python-argcomplete fprime-assert-analyzer)"
 ```
 
 Add those lines to your shell rc file to make completion permanent, or run
@@ -202,11 +256,12 @@ on guesses.
 | `queue-overflow` | Fan-out onto a queue; error only for a provable self-enqueue |
 | `cmd-tlm-paths` | Unwired command, time, event and telemetry ports |
 | `cpu-affinity` | Mutexes contended across pinned CPUs |
+| `dead-telemetry` | Declared channels never written and events never emitted |
 
 ### Data race detection
 
 `data-race` answers "which threads reach this member, and does any of them
-write it unsynchronized". It needs three facts the extractor now records per
+write it unsynchronized". It needs three facts the extractor records per
 handler: which members it **reads**, which it **writes**, and which **lock**
 members it takes.
 
@@ -219,14 +274,51 @@ Four access patterns are safe and are not reported:
   state with an explicit `Os::Mutex` is synchronized just as well, and without
   this the check reports every member such a component owns.
 
-What remains is split by shape. Two unsynchronized writers on different threads
-is a warning: the writes interleave and one can be lost. A single writer with
-readers elsewhere is informational: a reader can see a stale or partial value,
-but the writes cannot lose each other.
+What remains is reported as one warning per member — no dual-writer/torn-read
+split, because both are unsynchronized shared state and the fix is the same. The
+report shows **who** touches the member: the accessing handlers grouped into
+writers and readers, each with its dispatch kind and the threads that reach it.
 
-The evidence lists every accessing handler, its dispatch kind, whether it reads
-or writes, and the threads that reach it — so the answer is auditable rather
-than a verdict.
+The dedicated `fprime-data-race-analyzer` groups these by component type
+(collapsing instances of one component with the same field), and `--call-chains`
+prints, for each accessor, the full port call chain from every reaching thread's
+origin down to the handler — the same tracing the deadlock analysis gives a lock,
+so a surprising "reached by two threads" is auditable rather than a verdict.
+
+### `assert_analyzer.py` — input-tainted assert reachability
+
+A tripped `FW_ASSERT` calls the assert hook, which on flight hardware is a FATAL
+and a reboot. So an assert whose condition an **external input** can falsify is
+not a correctness bug but an availability (DoS) hazard: a crafted command, a
+malformed frame, or an out-of-range parameter reboots the vehicle.
+
+The extractor records, per handler, the `FW_ASSERT` sites whose condition
+references one of the handler's **own parameters** — the external-input surface
+(a command arg, a `Fw::Buffer`, an index/size). `fprime-assert-analyzer` joins
+that with the topology to classify each by how the input arrives, ranked
+unauthenticated-first:
+
+| Source | Meaning | Severity |
+| --- | --- | --- |
+| `ByteStream` | A buffer/deframed-data handler whose port is reachable from an external-facing producer (deframer, byte-stream driver, com stub). An **unauthenticated** attacker can trip it. | error (external) / warning |
+| `cmd` | A command handler (`cmd:<MNEMONIC>`). Trippable only over an **authenticated** command link. | warning |
+| `input` | Any other reached input port carrying a tainted value. | warning (external) / info |
+
+Each finding names the component, handler, `file:line`, the condition, the
+tainted argument, the exposure, and the threads that reach it. Text, `--json`,
+`--fail-on` and `--per-instance` work as in the other analyzers.
+
+The taint heuristic is **direct parameter reference** only, kept deliberately
+high-signal for v1. A value derived through a local (`frameSize = scanPos + 1`
+off a buffer) is not tracked, so a buffer-derived assert can be missed; a
+parameter-value assert inside `parameterUpdated` reads a local from
+`paramGet_*`, not the handler's `id` argument, so param-set taint is
+under-reported. Both are the safe direction — under-report, never a false FATAL
+claim.
+
+```bash
+fprime-assert-analyzer MyDeployment --fail-on error
+```
 
 ### `component_call_graph.py` — C++ handler → output port resolution
 

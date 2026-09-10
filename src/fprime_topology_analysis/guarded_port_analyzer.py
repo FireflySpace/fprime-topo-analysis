@@ -749,14 +749,9 @@ def load_suppressions(path: Path) -> Set[Tuple[str, str]]:
     return suppressions
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Analyze an F' topology for guarded-port lock-order hazards "
-            "(ABBA deadlocks) using fprime_python_model"
-        ),
-        epilog="Requires FPRIME_ENABLE_JSON_MODEL_GENERATION in CMakeLists.txt",
-    )
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register this analyzer's options on a parser (shared by the standalone
+    CLI and the ``fprime-lint guarded-port`` subcommand)."""
     cli.add_topology_args(parser)
     cli.add_report_args(parser)
     parser.add_argument(
@@ -778,9 +773,10 @@ def main():
         parser.add_argument(
             flag, type=int, default=default, help=f"Maximum {what} (default {default})"
         )
-    args = cli.parse_args(parser)
-    cli.configure_logging(args.verbose)
 
+
+def run(args) -> int:
+    """Run the guarded-port deadlock analysis from already-parsed arguments."""
     suppressions = set()
     if args.suppress:
         if not args.suppress.exists():
@@ -821,6 +817,20 @@ def main():
             f"{len(failing)} finding(s) at or above severity '{args.fail_on}'"
         )
     return len(failing)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Analyze an F' topology for guarded-port lock-order hazards "
+            "(ABBA deadlocks) using fprime_python_model"
+        ),
+        epilog="Requires FPRIME_ENABLE_JSON_MODEL_GENERATION in CMakeLists.txt",
+    )
+    add_cli_arguments(parser)
+    args = cli.parse_args(parser)
+    cli.configure_logging(args.verbose)
+    return run(args)
 
 
 if __name__ == "__main__":

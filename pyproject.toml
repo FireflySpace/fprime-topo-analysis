@@ -26,6 +26,7 @@ dependencies = [
 test = ["pytest>=7"]
 
 [project.scripts]
+fprime-lint = "fprime_topology_analysis.fprime_lint:main"
 fprime-guarded-port-analyzer = "fprime_topology_analysis.guarded_port_analyzer:main"
 fprime-async-queue-analyzer = "fprime_topology_analysis.async_queue_analyzer:main"
 fprime-topology-checks = "fprime_topology_analysis.topology_checks:main"

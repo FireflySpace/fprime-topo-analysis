@@ -75,20 +75,19 @@ def format_report(findings: List[Finding], skipped: List[str], graph) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Run static checks over an F' topology",
-        epilog="Check ids: " + ", ".join(c.id for c in CHECKS),
-    )
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the registry-runner options on a parser (shared by the standalone
+    CLI and the ``fprime-lint check`` subcommand)."""
     cli.add_topology_args(parser)
     cli.add_report_args(parser)
     parser.add_argument(
         "--checks", help="Comma separated check ids to run (default: all)"
     )
     parser.add_argument("--list-checks", action="store_true", help="List checks and exit")
-    args = cli.parse_args(parser)
-    cli.configure_logging(args.verbose)
 
+
+def run(args) -> int:
+    """Run the check registry from already-parsed arguments."""
     if args.list_checks:
         for check in CHECKS:
             needs = " (needs C++ analysis)" if check.requires_flow else ""
@@ -138,6 +137,17 @@ def main() -> int:
         return 0
     threshold = Severity(args.fail_on).rank
     return len([f for f in findings if f.severity.rank >= threshold])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run static checks over an F' topology",
+        epilog="Check ids: " + ", ".join(c.id for c in CHECKS),
+    )
+    add_cli_arguments(parser)
+    args = cli.parse_args(parser)
+    cli.configure_logging(args.verbose)
+    return run(args)
 
 
 if __name__ == "__main__":
