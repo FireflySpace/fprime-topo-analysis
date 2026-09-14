@@ -66,6 +66,29 @@ THREAD_ORIGIN_PREFIX = "<thread:"
 # of a second thread.
 UNKNOWN_THREAD = "<unknown>"
 
+# A task/thread that declares no explicit priority runs at the Os default, which
+# F' places below every explicitly-numbered task. Modeled as a ranked baseline
+# (not None) so priority-inversion / async-queue / cpu-affinity reasoning can
+# order a default-priority thread against explicit ones instead of skipping it.
+# Below any real F' priority (0..255), so min()/max() rank it lowest.
+TASK_PRIORITY_DEFAULT = -1
+
+
+def origin_instance(origin: str) -> Optional[str]:
+    """The instance a ``<thread:...>`` origin belongs to, dropping any
+    ``:routine`` suffix a spawned Os::Task adds (``<thread:inst:routine>`` ->
+    ``inst``). ``None`` when the token is not a thread origin (e.g. ``<unknown>``).
+
+    Shared so every consumer parses the origin the one right way: stripping only
+    ``<thread:`` left ``inst:routine`` behind, which never matched a real instance
+    and so silently dropped every spawned task thread's priority / cpu - the
+    thread-origin under-attribution this fixes.
+    """
+    if not origin.startswith(THREAD_ORIGIN_PREFIX):
+        return None
+    return origin[len(THREAD_ORIGIN_PREFIX) : -1].split(":", 1)[0]
+
+
 DEFAULT_MAX_STATES = 500000
 
 JSON_AST_FILE = "fpp-ast.json"
@@ -104,6 +127,17 @@ class _TopologyModel(fpm_FprimePythonModel):
             self.fpp_analysis_json_file,
             self.location_map,
         ).translate_analysis_json()
+
+
+def _annotation_text(a_node) -> str:
+    """The FPP doc annotation on a member node - its ``@``/``@<`` lines joined.
+
+    FPP represents an annotated node as ``(pre_annotation, node, post_annotation)``
+    (fpp_ast.Annotated), where the annotations are the ``@ ...`` / ``@< ...`` doc
+    lines. An empty string means the declaration carries no doc comment at all.
+    """
+    pre, _node, post = a_node
+    return " ".join(str(line) for line in (*pre, *post)).strip()
 
 
 class Severity(Enum):
@@ -169,6 +203,11 @@ class InstanceInfo:
     port_queue_full: Dict[str, str] = field(default_factory=dict)
     # Port name -> declared array size; 1 unless the port declares [n]
     port_sizes: Dict[str, int] = field(default_factory=dict)
+    # Internal (self-dispatch) input ports - always async, never topology-wired
+    # (a component posts to its own internal port from a sync handler, the
+    # trampoline pattern: a rate group's CycleIn forwards to CycleInInternal).
+    # "Unconnected" is not a sign of deadness for these, unlike a general input.
+    internal_ports: Set[str] = field(default_factory=set)
     # Name of the command recv port, when the component has one
     cmd_port: Optional[str] = None
     # Command mnemonic -> dispatch kinds
@@ -197,6 +236,18 @@ class InstanceInfo:
     def task_priority(self) -> Optional[int]:
         """Thread priority of this instance's task, if it has one"""
         return self.ci.priority
+
+    @property
+    def effective_task_priority(self) -> Optional[int]:
+        """Declared task priority, or the ranked default baseline for a threaded
+        instance that declares none (F' places an unnumbered task below every
+        explicitly-numbered one). ``None`` for an instance with no thread of its
+        own, so a passive component is never handed a phantom priority."""
+        if self.task_priority is not None:
+            return self.task_priority
+        if self.is_own_thread or self.is_queued:
+            return TASK_PRIORITY_DEFAULT
+        return None
 
     @property
     def is_own_thread(self) -> bool:
@@ -233,6 +284,41 @@ class InstanceInfo:
             str(event.get_name())
             for event in self.ci.component.event_map.values()
         )
+
+    def interface_elements(self) -> List[Tuple[str, str, str]]:
+        """``(kind, name, annotation)`` for this component's params, commands,
+        telemetry channels and events - the FPP interface a maintainer documents
+        with ``@`` doc comments.
+
+        ``annotation`` is the joined ``@``/``@<`` text; an empty string means the
+        declaration carries none. This is a component-type property (every
+        instance of a type shares it), so the caller reports per type, not per
+        instance.
+
+        Auto-generated parameter set/save commands (CommandParam) are excluded:
+        they inherit the parameter's own annotation, so flagging them would report
+        the same missing doc as the parameter itself, twice more.
+        """
+        component = self.ci.component
+        elements: List[Tuple[str, str, str]] = []
+        elements.extend(
+            ("param", str(param.get_name()), _annotation_text(param.a_node))
+            for param in component.param_map.values()
+        )
+        elements.extend(
+            ("command", str(command.get_name()), _annotation_text(command.a_node))
+            for command in component.command_map.values()
+            if isinstance(command, fpm_command.CommandNonParam)
+        )
+        elements.extend(
+            ("telemetry", str(channel.get_name()), _annotation_text(channel.a_node))
+            for channel in component.tlm_channel_map.values()
+        )
+        elements.extend(
+            ("event", str(event.get_name()), _annotation_text(event.a_node))
+            for event in component.event_map.values()
+        )
+        return elements
 
     def guarded_entries(self) -> List[str]:
         """Input ports that acquire this instance's guarded mutex"""
@@ -701,6 +787,8 @@ class TopologyGraph:
                 kinds = self._input_sync_kinds(ci, port_instance)
                 if kinds:
                     info.input_ports[str(port_name)] = kinds
+                if isinstance(port_instance, fpm_port_instance.InternalPortInstance):
+                    info.internal_ports.add(str(port_name))
                 priority = self._port_priority(port_instance)
                 if priority is not None:
                     info.port_priorities[str(port_name)] = priority
@@ -836,7 +924,21 @@ class TopologyGraph:
 
         Unconnected ports are deliberately *not* treated as threads: an
         unconnected getter is dead or pulled by reference, not an independent
-        thread, and modeling it as one only manufactures phantom hazards.
+        thread, and modeling it as one only manufactures phantom hazards. The
+        own-thread seed is placed only onto CONNECTED async inputs for the same
+        reason - an unconnected async input never receives a message, so its
+        handler never runs (see the seed loop below).
+
+        TODO(reachability): two finer dead-branch prunings remain, both needing
+        interprocedural data-flow the flow map does not yet expose, so they are
+        left unmodeled (over-approximating reachability, the safe direction):
+          * a cross-handler isConnected state flag - one handler records
+            isConnected_<port> into a member, a second gates an out-call on that
+            member - so a branch that is statically reachable is dead whenever the
+            port is unwired;
+          * a sibling-input-unconnected => container-empty => dead-branch, where a
+            handler iterates a container only ever populated by an unconnected
+            sibling input's handler, so the loop body never runs.
 
         Several analyses need this - which threads contend for a mutex, whether
         two threads reach one passive component, whether a handler is reachable
@@ -844,17 +946,17 @@ class TopologyGraph:
         """
         origins: List[Tuple[str, PortKey, SyncKind]] = []
 
+        connected = self._connected_input_set()
         for name, info in self.instances.items():
             if info.is_own_thread:
-                for port_name, kinds in info.input_ports.items():
-                    if SyncKind.ASYNC in kinds:
-                        origins.append(
-                            (
-                                f"{THREAD_ORIGIN_PREFIX}{name}>",
-                                PortKey(name, port_name),
-                                SyncKind.ASYNC,
-                            )
-                        )
+                origins.extend(
+                    (
+                        f"{THREAD_ORIGIN_PREFIX}{name}>",
+                        PortKey(name, port_name),
+                        SyncKind.ASYNC,
+                    )
+                    for port_name in self._own_thread_seed_ports(name, info, connected)
+                )
 
         origins.extend(self._task_thread_origins())
         origins.extend(self._spontaneous_thread_origins())
@@ -869,19 +971,52 @@ class TopologyGraph:
         for label, start, kind in self._queued_pump_origins():
             self._propagate_origin(label, start, kind)
 
+    @staticmethod
+    def _own_thread_seed_ports(
+        name: str, info: "InstanceInfo", connected: Set[str]
+    ) -> List[str]:
+        """The async input ports an own-thread (active/queued) instance's thread
+        origin is seeded onto.
+
+        A CONNECTED async input is where external work arrives, so it always
+        seeds. An INTERNAL async input (a self-dispatch / trampoline target such
+        as a rate group's CycleInInternal) is never topology-wired yet the own
+        thread runs it, so it must seed too - otherwise the cycle work it drives
+        (RateGroupMemberOut -> the scheduled members) is orphaned. An UNCONNECTED
+        general async input receives no message, so its handler never runs and
+        must NOT be seeded - that is what let a dead handler look reachable and
+        asserted a false unconnected-port ERROR (an unconnected request port
+        driving an unconnected response port). But an active component's Os::Task exists regardless:
+        if NONE of its async inputs is connected or internal the thread of control
+        would vanish entirely, so we fall back to seeding its async inputs (a
+        stand-in for a thread whose real driver - a C++ loop / Os::Task - the flow
+        map may not expose). Precise where the thread is anchored by a live or
+        internal input; conservative only where it is not.
+        """
+        async_inputs = [
+            port for port, kinds in info.input_ports.items() if SyncKind.ASYNC in kinds
+        ]
+        seeded = [
+            port
+            for port in async_inputs
+            if str(PortKey(name, port)) in connected or port in info.internal_ports
+        ]
+        return seeded or async_inputs
+
     def _queued_pump_origins(self) -> List[Tuple[str, PortKey, SyncKind]]:
         """Origins for a queued component's async handlers: the thread(s) that
         pump its queue, seeded at each of its async input ports."""
         origins: List[Tuple[str, PortKey, SyncKind]] = []
+        connected = self._connected_input_set()
         for name, info in self.instances.items():
             if not info.is_queued:
                 continue
             pumps = self.pump_threads(name)
             if not pumps:
                 continue
-            for port_name, kinds in info.input_ports.items():
-                if SyncKind.ASYNC not in kinds:
-                    continue
+            # Same rule as an active instance: a CONNECTED async input carries the
+            # pump thread; fall back to all async inputs only if none is connected.
+            for port_name in self._own_thread_seed_ports(name, info, connected):
                 origins.extend(
                     (origin, PortKey(name, port_name), SyncKind.ASYNC)
                     for origin in pumps
@@ -960,6 +1095,17 @@ class TopologyGraph:
             return
         self._origins_computed = True
         self._compute_thread_origins()
+
+    def thread_origins(self) -> Set[str]:
+        """Every real thread origin the graph attributes to some port: active /
+        queued own threads, spawned Os::Task threads, and spontaneous cycle
+        sources. The ``<unknown>`` sentinel is not one. Callers that need to root
+        an analysis at every thread of control (stack depth) iterate these."""
+        self.ensure_thread_origins()
+        origins: Set[str] = set()
+        for tokens in self.port_threads.values():
+            origins |= {t for t in tokens if t.startswith(THREAD_ORIGIN_PREFIX)}
+        return origins
 
     def threads_reaching(self, port: PortKey) -> Set[str]:
         """Thread origins that can invoke one input port.
@@ -1276,6 +1422,40 @@ class TopologyGraph:
                 budget=budget,
             )
         return truncated
+
+    def walk_handler(
+        self,
+        entry: PortKey,
+        flow_entry: str,
+        on_hop: Callable[[Hop], Any],
+        initial_state: Any = None,
+        state_key: Callable[[Any], Any] = lambda state: state,
+        budget: Optional[List[int]] = None,
+    ) -> bool:
+        """Walk the chains leaving one explicitly named handler.
+
+        Like :meth:`walk_chains`, but the caller names the flow-map handler
+        directly instead of deriving it from a port and dispatch kind. This is
+        for entry points that are not typed input ports - the parameter hooks
+        ``param:updated`` / ``param:loaded``, which run under m_paramLock - and
+        for re-entering a component at a destination with locks already held.
+        """
+        if self.instances.get(entry.instance) is None:
+            return False
+        if budget is None:
+            budget = [DEFAULT_MAX_STATES]
+        return self._descend(
+            entry=entry,
+            entry_flow=flow_entry,
+            instance=entry.instance,
+            flow_entry=flow_entry,
+            state=initial_state,
+            path=[f"{entry} [{flow_entry} entry]"],
+            on_hop=on_hop,
+            state_key=state_key,
+            visited=set(),
+            budget=budget,
+        )
 
     def _descend(
         self,

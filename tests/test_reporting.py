@@ -78,7 +78,7 @@ def test_hide_cmds_drops_command_handler_producers():
             source="dataSrc.out", thread_kind="active", thread_priority=20
         ),
         InboundProducer(
-            source="cmdDisp.send",
+            source="dispatcher.send",
             thread_kind="active",
             thread_priority=20,
             emit_context="async command handler DO_THING",
@@ -102,9 +102,9 @@ def test_hide_cmds_drops_command_handler_producers():
     shown = render_markdown([row], include_rates=False)
     hidden = render_markdown([row], include_rates=False, hide_cmds=True)
 
-    assert "dataSrc.out" in shown and "cmdDisp.send" in shown
+    assert "dataSrc.out" in shown and "dispatcher.send" in shown
     assert "dataSrc.out" in hidden
-    assert "cmdDisp.send" not in hidden
+    assert "dispatcher.send" not in hidden
 
 
 def test_drop_port_filter_removes_groups_and_empty_queues():

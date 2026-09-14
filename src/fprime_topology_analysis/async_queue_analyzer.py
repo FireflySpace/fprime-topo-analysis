@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import cli
+from . import cli, rules
 from .port_flow import UnresolvedFlowError
 from .rate_groups import RateInference, infer_rate_groups
 from .topology_graph import (
@@ -460,7 +460,8 @@ def render_markdown(
     lines = [
         "# Async Queue Group Analysis",
         "",
-        "Priority relation:",
+        f"Priority relation ({rules.FTA_ASYNC_PRODUCER_OUTRANKS}, "
+        f"explain with `fprime-lint --explain {rules.FTA_ASYNC_PRODUCER_OUTRANKS}`):",
         "",
         "- 🔴 active producer outranks the drain thread",
         "- 🟠 caller-thread priority is unresolved",
@@ -982,7 +983,7 @@ def format_requeue_drops(drops: List[RequeueDrop]) -> str:
     """Render the self re-queue section of the report"""
     if not drops:
         return ""
-    lines = ["", "## Self Re-queue Priority Drops", ""]
+    lines = ["", f"## Self Re-queue Priority Drops ({rules.FTA_ASYNC_REQUEUE_DROP})", ""]
     lines.append(
         "Work arriving at these ports is re-queued onto the same component's "
         "queue at a lower priority, so the rest of the chain waits behind "

@@ -21,8 +21,16 @@ import logging
 import sys
 from typing import Dict, List, Optional, Tuple
 
-from . import cli
-from .checks import DataRace, Finding, MemberAccess, _accessor_threads
+from . import cli, rules
+from .checks import (
+    DataRace,
+    Finding,
+    MemberAccess,
+    _accessor_threads,
+    subject_component,
+    subject_instance,
+    subject_member,
+)
 from .port_flow import UnresolvedFlowError
 from .topology_graph import (
     THREAD_ORIGIN_PREFIX,
@@ -33,20 +41,11 @@ from .topology_graph import (
 
 logger = logging.getLogger(__name__)
 
-
-def _instance(subject: str) -> str:
-    """The instance of a "<instance>.<member>" subject (instance may be dotted)."""
-    return subject.rpartition(".")[0]
-
-
-def _member(subject: str) -> str:
-    return subject.rpartition(".")[2]
-
-
-def _component(graph: TopologyGraph, subject: str) -> str:
-    """The FPP component type behind a finding's instance, for de-duplication."""
-    info = graph.instances.get(_instance(subject))
-    return info.component_name if info else _instance(subject)
+# Subject parsing is shared with the fprime-lint aggregate so both collapse the
+# same issue across instances of one component type identically.
+_instance = subject_instance
+_member = subject_member
+_component = subject_component
 
 
 def _group_by_type(
@@ -131,9 +130,9 @@ def _render(
         tags.append(instances[0])
     elif len(instances) > 1:
         tags.append(f"{len(instances)} instances")
-    paren = f"  ({', '.join(tags)})" if tags else ""
+    suffix = f"({', '.join(tags)})" if tags else ""
 
-    out = [f"  [{sev}] {name}{paren}", f"    {finding.message}"]
+    out = ["  " + rules.headline(sev, finding.code, name, suffix)]
     if len(instances) > 1:
         listed = ", ".join(instances[:8])
         if len(instances) > 8:
@@ -179,6 +178,9 @@ def format_report(
         lines.append("No data races.")
         lines.append("")
         return "\n".join(lines)
+
+    lines.extend(rules.legend(f.code for f in findings))
+    lines.append("")
 
     by_component: Dict[str, List[Finding]] = {}
     for finding in findings:
@@ -259,6 +261,7 @@ def run(args) -> int:
                         {
                             "subject": f.subject,
                             "component": _component(graph, f.subject),
+                            "code": f.code,
                             "severity": f.severity.value,
                             "message": f.message,
                             "evidence": f.evidence,

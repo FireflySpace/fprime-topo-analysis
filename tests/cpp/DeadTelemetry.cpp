@@ -2,6 +2,22 @@
 
 namespace RegTest {
 
+// A delegate/helper class holding a back-pointer to the component (the CFDP
+// TransactionRx -> m_cfdpManager pattern). It emits a channel and an event that
+// the component itself never writes/logs directly. The emit's lexical class is
+// DeadHelper, which is owned by no component, so the whole-component aggregate
+// misses it - unless the emit is attributed to the DECLARING component resolved
+// from the tlmWrite_/log_ member's semantic_parent (DeadTelemetryComponentBase).
+class DeadHelper {
+  public:
+    void report(DeadTelemetryComponentBase* parent);
+};
+
+void DeadHelper::report(DeadTelemetryComponentBase* parent) {
+    parent->tlmWrite_ViaDelegate(0);
+    parent->log_WARNING_LO_DelegateEvent(0);
+}
+
 class DeadTelemetry : public DeadTelemetryComponentBase {
   protected:
     void updateIn_handler(int portNum) override;
@@ -12,7 +28,17 @@ class DeadTelemetry : public DeadTelemetryComponentBase {
 
   private:
     void report();
+    // Registers per-channel writers in a function-pointer table, then would call
+    // them indirectly - the Svc::SystemResources pattern. The channel is never
+    // named at a call site, only via &...::tlmWrite_ViaPointer.
+    typedef void (DeadTelemetry::*TlmFn)(int);
+    void setup();
+    TlmFn m_tlm_functions[1];
 };
+
+void DeadTelemetry::setup() {
+    this->m_tlm_functions[0] = &DeadTelemetry::tlmWrite_ViaPointer;
+}
 
 // Emits a channel and an event no port handler ever reaches. The dead-telemetry
 // check must count these via the component-level aggregate, not per handler.

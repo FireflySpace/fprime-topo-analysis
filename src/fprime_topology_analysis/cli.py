@@ -631,12 +631,19 @@ def resolve_analysis_artifacts(args, *, require_cpp: bool = True) -> AnalysisArt
     return artifacts
 
 
-def load_flow(args, *, allow_empty: bool = False) -> PortFlowMap:
-    """Derive intra-component call flow for the selected deployment."""
-    if args.permissive:
-        return PortFlowMap.permissive()
+def _flow_from_artifacts(
+    artifacts: AnalysisArtifacts,
+    *,
+    jobs: Optional[int] = None,
+    allow_empty: bool = False,
+) -> PortFlowMap:
+    """Run the C++ call-flow analysis for one already-resolved deployment.
 
-    artifacts = resolve_analysis_artifacts(args, require_cpp=not allow_empty)
+    The libclang pass is keyed on ``compile_commands`` alone, so several
+    deployments that share one build cache share this result - see
+    ``build_flow_from_artifacts``, which the --all-deployments path uses to build
+    the map once per distinct compile_commands.
+    """
     if artifacts.compile_commands is None:
         return PortFlowMap.empty()
 
@@ -647,7 +654,7 @@ def load_flow(args, *, allow_empty: bool = False) -> PortFlowMap:
         data = CallGraphExtractor(
             compile_commands=artifacts.compile_commands,
             exclude_pattern=r"/(?:test|tests)/",
-            jobs=getattr(args, "jobs", None),
+            jobs=jobs,
             unit_cache_dir=(
                 artifacts.compile_commands.parent
                 / ".fprime-topology-analysis"
@@ -665,9 +672,10 @@ def load_flow(args, *, allow_empty: bool = False) -> PortFlowMap:
     return PortFlowMap(data)
 
 
-def load_graph(args, flow: PortFlowMap) -> TopologyGraph:
-    """Build the topology graph for the selected source deployment."""
-    artifacts = resolve_analysis_artifacts(args, require_cpp=False)
+def _graph_from_artifacts(
+    artifacts: AnalysisArtifacts, flow: PortFlowMap
+) -> TopologyGraph:
+    """Build the topology graph from one deployment's resolved model + flow."""
     try:
         return TopologyGraph(
             artifacts.topology_path,
@@ -679,6 +687,87 @@ def load_graph(args, flow: PortFlowMap) -> TopologyGraph:
             f"Could not load the deployment topology for {artifacts.deployment_dir}. "
             "Rebuild that deployment and try again."
         ) from None
+
+
+def load_flow(args, *, allow_empty: bool = False) -> PortFlowMap:
+    """Derive intra-component call flow for the selected deployment."""
+    if args.permissive:
+        return PortFlowMap.permissive()
+
+    artifacts = resolve_analysis_artifacts(args, require_cpp=not allow_empty)
+    return _flow_from_artifacts(
+        artifacts, jobs=getattr(args, "jobs", None), allow_empty=allow_empty
+    )
+
+
+def load_graph(args, flow: PortFlowMap) -> TopologyGraph:
+    """Build the topology graph for the selected source deployment."""
+    artifacts = resolve_analysis_artifacts(args, require_cpp=False)
+    return _graph_from_artifacts(artifacts, flow)
+
+
+# ----------------------------------------------------------------------
+# Multi-deployment discovery (the --all-deployments fast path)
+# ----------------------------------------------------------------------
+
+
+def discover_deployment_sources(args) -> list[DeploymentSource]:
+    """Every ``deployment topology`` declaration under the source path.
+
+    This is the ``resolve_deployment_source`` discovery without the "exactly one"
+    demand: --all-deployments wants the whole set, deduped and stably ordered.
+    """
+    selected = _input_path(args)
+    if not selected.exists():
+        raise CliError(f"Project or deployment path not found: {selected}")
+    if not selected.is_dir():
+        raise CliError(f"Project or deployment path is not a directory: {selected}")
+
+    project_root = _project_root(selected)
+    declarations = _deployment_declarations(selected, project_root)
+    if not declarations and project_root != selected:
+        declarations = _deployment_declarations(project_root, project_root)
+
+    unique = {
+        (item.topology_file, item.topology_name): item for item in declarations
+    }
+    return sorted(
+        unique.values(), key=lambda item: (item.deployment_dir, item.topology_name)
+    )
+
+
+def available_artifacts(source: DeploymentSource) -> Optional[AnalysisArtifacts]:
+    """Resolve the generated inputs for one already-built deployment, or None.
+
+    Unlike ``resolve_analysis_artifacts`` this never shells out to fprime-util to
+    build: --all-deployments works off what is already generated and skips a
+    deployment that is not, so one un-built deployment cannot stall the sweep.
+    """
+    return _available_artifacts(source)
+
+
+def build_flow_from_artifacts(
+    artifacts: AnalysisArtifacts,
+    *,
+    jobs: Optional[int] = None,
+    permissive: bool = False,
+    allow_empty: bool = False,
+) -> PortFlowMap:
+    """The flow map for one deployment, honoring --permissive.
+
+    Built once per distinct ``compile_commands`` by the --all-deployments path;
+    the map depends only on the C++ compilation, not on the topology model.
+    """
+    if permissive:
+        return PortFlowMap.permissive()
+    return _flow_from_artifacts(artifacts, jobs=jobs, allow_empty=allow_empty)
+
+
+def build_graph_from_artifacts(
+    artifacts: AnalysisArtifacts, flow: PortFlowMap
+) -> TopologyGraph:
+    """The topology graph for one deployment, given a (possibly shared) flow map."""
+    return _graph_from_artifacts(artifacts, flow)
 
 
 def report_error(error: CliError, verbose: bool = False) -> int:

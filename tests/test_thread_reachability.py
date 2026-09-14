@@ -13,7 +13,7 @@ def test_thread_origin_resolves_from_instance_name(graph_builder):
     graph = graph_builder("thread_reach")
     assert tr._origins_for(graph, "TR.drv") == ["<thread:TR.drv>"]
     # A passive component has no thread of its own.
-    assert tr._origins_for(graph, "TR.alpha") == []
+    assert tr._origins_for(graph, "TR.guardA") == []
 
 
 def test_bare_instance_name_falls_back_to_qualified(graph_builder):
@@ -25,7 +25,7 @@ def test_bare_instance_name_falls_back_to_qualified(graph_builder):
     # An exact qualified name still wins; the fallback never shadows it.
     assert tr._origins_for(graph, "TR.drv") == ["<thread:TR.drv>"]
     # A passive component has no thread even by its bare name.
-    assert tr._origins_for(graph, "alpha") == []
+    assert tr._origins_for(graph, "guardA") == []
 
 
 def test_thread_reaches_ports_and_acquires_nested_mutexes(graph_builder):
@@ -37,13 +37,13 @@ def test_thread_reaches_ports_and_acquires_nested_mutexes(graph_builder):
 
     # It calls into both guarded components.
     reached = {inst: {p for p, _ in ports} for inst, ports in result["reaches"].items()}
-    assert "gIn" in reached.get("TR.alpha", set())
-    assert "gIn" in reached.get("TR.beta", set())
+    assert "gIn" in reached.get("TR.guardA", set())
+    assert "gIn" in reached.get("TR.guardB", set())
 
-    # And it takes both guarded-port mutexes, beta nested inside alpha.
-    assert set(result["mutexes"]) == {"TR.alpha", "TR.beta"}
-    assert result["mutexes"]["TR.alpha"]["depth"] == 0
-    assert result["mutexes"]["TR.beta"]["depth"] == 1
+    # And it takes both guarded-port mutexes, guardB nested inside guardA.
+    assert set(result["mutexes"]) == {"TR.guardA", "TR.guardB"}
+    assert result["mutexes"]["TR.guardA"]["depth"] == 0
+    assert result["mutexes"]["TR.guardB"]["depth"] == 1
 
 
 def test_list_threads_includes_the_driver(graph_builder):
@@ -66,5 +66,5 @@ def test_thread_completer_scans_fpp_for_active_instances():
     completions = cli.complete_thread(prefix="TR", parsed_args=args)
     # The active driver is offered, fully qualified; the passive components are not.
     assert "TR.drv" in completions
-    assert "TR.alpha" not in completions
-    assert "TR.beta" not in completions
+    assert "TR.guardA" not in completions
+    assert "TR.guardB" not in completions

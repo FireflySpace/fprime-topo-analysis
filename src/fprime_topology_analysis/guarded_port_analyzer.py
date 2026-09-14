@@ -21,29 +21,41 @@ lock-order cycles:
 * ``ABBA`` - a lock-order cycle two distinct real threads can drive in opposite
   orders: one thread takes A-then-B while another takes B-then-A. "Real" means a
   ``<thread:...>`` origin (an active/queued instance's own thread).
+* ``LOCK_ORDER_ABBA`` - the same, for a cycle that spans more than the
+  guarded-port mutex.
+* ``ATOMIC_REENTRANT`` - a single full-expression double-locks one mutex-backed
+  ``Utils::Atomic``.
 
 A cycle that no two distinct real threads are known to drive in opposite orders
 (only one thread reaches it, or its only other attribution is ``<unknown>``) is
 latent, not a current hazard, and is *not reported*. It becomes a real ABBA only
 once a second thread reaches either side.
 
-Only ``m_guardedPortMutex`` is modeled. The parameter mutex ``m_paramLock`` is a
-leaf lock: the generated code always releases it before invoking an output port,
-so it cannot take part in a cross-component cycle. (It *is* held across calls
-into a user-supplied external-parameter delegate, which is C++ the topology does
-not describe.)
+The lock-order graph's nodes are **all** the locks a synchronous chain can hold,
+so a cycle through any mix of them is a deadlock:
+
+* the implicit per-component guarded-port mutex (``m_guardedPortMutex``);
+* an explicit ``Os::Mutex`` member a handler locks itself (from the extractor's
+  ``locks_taken``), held across the handler's synchronous subtree;
+* the parameter framework lock ``m_paramLock`` - held across ``parameterUpdated``
+  / ``parametersLoaded`` (so a hook that calls out to a guarded port is an edge)
+  and taken briefly by ``paramGet_<NAME>`` (so a handler reading a parameter is
+  an edge to it);
+* a mutex-backed ``Utils::Atomic`` handle (``operator()`` / ``operator->``): a
+  call made while the handle is alive runs with the atomic's mutex held.
 """
 
 import sys
 import argparse
 import json
 import logging
+from collections import Counter
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 
-from . import cli
+from . import cli, rules
 from .port_flow import UnresolvedFlowError
 from .topology_graph import (
     STOP,
@@ -70,9 +82,46 @@ class FindingKind(Enum):
     SELF_DEADLOCK = "SELF_DEADLOCK"
     ABBA = "ABBA"
     ABBA_SINGLE_THREAD = "ABBA_SINGLE_THREAD"
+    # A cycle spanning more than the guarded-port mutex (explicit Os::Mutex,
+    # m_paramLock, or a Utils::Atomic handle).
+    LOCK_ORDER_ABBA = "LOCK_ORDER_ABBA"
+    # Two locked handles on one mutex-backed atomic in a single full-expression.
+    ATOMIC_REENTRANT = "ATOMIC_REENTRANT"
 
     def __str__(self):
         return self.value
+
+
+class LockKind(Enum):
+    """What a lock-order-graph node is - which lock the component holds.
+
+    The graph's nodes are all the locks a synchronous chain can hold, not only
+    the implicit guarded-port mutex, so a cycle through any mix of them is a
+    deadlock.
+    """
+
+    #: The implicit per-component guarded-port mutex (m_guardedPortMutex).
+    GUARDED = "guarded"
+    #: An explicit Os::Mutex member the handler locks itself.
+    MUTEX = "mutex"
+    #: The parameter framework lock (m_paramLock), held across parameterUpdated /
+    #: parametersLoaded and taken briefly by paramGet_<NAME>.
+    PARAM = "param"
+    #: A mutex-backed Utils::Atomic's internal mutex, held by a locked handle.
+    ATOMIC = "atomic"
+
+    def __str__(self):
+        return self.value
+
+
+#: The stable FTA rule code per reported finding kind (single-thread cycles are
+#: latent and never reported, so they need none).
+KIND_CODE = {
+    FindingKind.SELF_DEADLOCK: rules.FTA_GUARDED_SELF,
+    FindingKind.ABBA: rules.FTA_GUARDED_ABBA,
+    FindingKind.LOCK_ORDER_ABBA: rules.FTA_LOCK_ORDER_ABBA,
+    FindingKind.ATOMIC_REENTRANT: rules.FTA_ATOMIC_REENTRANT,
+}
 
 
 @dataclass
@@ -145,6 +194,10 @@ class GuardedPortAnalyzer:
         self.show_call_chains = show_call_chains
         # (holder, acquired) -> representative edge
         self.lock_edges: Dict[Tuple[str, str], LockEdge] = {}
+        # lock-node id -> its LockKind, for reporting which locks a cycle spans
+        self.lock_kinds: Dict[str, LockKind] = {}
+        # Connected input ports, cached once the lock graph build begins.
+        self._connected: Set[str] = set()
         self.findings: List[Finding] = []
         self.truncated = False
 
@@ -174,72 +227,336 @@ class GuardedPortAnalyzer:
     # Lock-order graph
     # ------------------------------------------------------------------
 
-    def build_lock_graph(self) -> None:
-        """Walk every guarded entry point, recording nested lock acquisitions.
+    # ------------------------------------------------------------------
+    # Lock-node identity
+    # ------------------------------------------------------------------
 
-        The traversal itself lives in TopologyGraph. All this supplies is the
-        lock policy: a guarded hop takes a mutex and descends with it held, a
-        sync hop descends unchanged, and an async hop ends the chain because
-        the caller's locks are released before the message is serviced.
+    @staticmethod
+    def _member_name(qualified: str) -> str:
+        """The bare field name of a ``Owner::field`` member."""
+        return qualified.rsplit("::", 1)[-1]
+
+    def _lock_id(self, kind: LockKind, instance: str, member: str = "") -> str:
+        """The graph node id for one lock, registering its kind for reporting.
+
+        The guarded-port mutex keeps the bare instance name as its id, so the
+        guarded-only graph (and its callers) is unchanged; the other kinds use a
+        space-marked suffix that cannot collide with an instance name or a port.
+        """
+        if kind == LockKind.GUARDED:
+            lid = instance
+        elif kind == LockKind.PARAM:
+            lid = f"{instance} <param>"
+        elif kind == LockKind.MUTEX:
+            lid = f"{instance} mutex:{self._member_name(member)}"
+        else:  # ATOMIC
+            lid = f"{instance} atomic:{self._member_name(member)}"
+        self.lock_kinds[lid] = kind
+        return lid
+
+    def _flow_entries(self, info: InstanceInfo, port: str) -> Set[str]:
+        """Every flow-map handler behind an input port, across its dispatch kinds."""
+        entries: Set[str] = set()
+        for kind in info.input_ports.get(port, set()):
+            entries.update(info.flow_entries(port, kind))
+        return entries
+
+    def _entry_mutexes(self, instance: str, component: str, flow_entries: Set[str]) -> List[str]:
+        """Explicit Os::Mutex members a set of handlers lock, as lock ids."""
+        members: Set[str] = set()
+        for entry in flow_entries:
+            members.update(self.graph.flow.facet(component, entry, "locks_taken"))
+        return [self._lock_id(LockKind.MUTEX, instance, m) for m in sorted(members)]
+
+    def _entry_reads_param(self, component: str, flow_entries: Set[str]) -> bool:
+        return any(
+            self.graph.flow.handler_reads_param(component, entry)
+            for entry in flow_entries
+        )
+
+    # ------------------------------------------------------------------
+    # Lock-order graph
+    # ------------------------------------------------------------------
+
+    def build_lock_graph(self) -> None:
+        """Walk every lock-holding entry point, recording nested acquisitions.
+
+        The held-lock model (component_call_graph) gives each lock a real held
+        SPAN. Only a guarded input-port handler holds a lock across its WHOLE
+        synchronous subtree (the framework locks the guarded mutex around the
+        handler), so the main walk is seeded from guarded entries and threads that
+        mutex forward. Every other held lock - an explicit Os::Mutex, a
+        Utils::Atomic handle, a this->lock() span - is held only over its lexical
+        extent, so it is seeded from exactly the output ports the model records
+        inside that span (``_walk_lock_scopes``), never across the whole subtree.
+        An explicit mutex acquired on a hop still records a holder->mutex edge (it
+        is taken while the guarded mutex is held) but is not threaded forward; its
+        own outward span is seeded separately. The parameter lock is leaf-only:
+        paramGet takes it briefly under whatever is held, and F' releases it before
+        calling parameterUpdated, so it never holds anything across an out-call.
         """
         budget = [self.max_states]
-        connected = self.graph.connected_inputs()
+        self._connected = self.graph.connected_inputs()
         for name in sorted(self.instances):
             info = self.instances[name]
-            for port_name in info.guarded_entries():
+            guarded_ports = set(info.guarded_entries())
+            for port_name in sorted(info.input_ports):
                 entry = PortKey(name, port_name)
                 # Nothing drives an unconnected entry, so its handler never runs
-                # and it starts no real lock chain. Walking it would only
-                # manufacture phantom edges attributed to <unknown>.
-                if str(entry) not in connected:
+                # and it starts no real lock chain.
+                if str(entry) not in self._connected:
                     continue
-                threads = self._entry_threads(entry)
-                logger.debug(
-                    f"Walking guarded entry {entry} threads={sorted(threads)}"
-                )
-                self.truncated |= self.graph.walk_chains(
+                # Only a guarded handler holds a mutex across its whole subtree.
+                # A plain sync/async handler's explicit spans are seeded by
+                # _walk_lock_scopes from the ports actually inside them.
+                if port_name not in guarded_ports:
+                    continue
+                flow_entries = self._flow_entries(info, port_name)
+                self._seed_walk(
                     entry=entry,
-                    entry_kind=SyncKind.GUARDED,
-                    on_hop=self._on_hop(entry, threads),
-                    # State is the ordered stack of instance mutexes held
-                    initial_state=(name,),
-                    state_key=frozenset,
+                    flow_entries=flow_entries,
+                    guarded=True,
+                    mutexes=self._entry_mutexes(name, info.component_name, flow_entries),
+                    reads_param=self._entry_reads_param(info.component_name, flow_entries),
+                    base_held=(),
+                    threads=self._entry_threads(entry),
                     budget=budget,
                 )
+            self._walk_lock_scopes(name, info, budget)
+
+    def _seed_walk(
+        self,
+        entry: PortKey,
+        flow_entries: Set[str],
+        guarded: bool,
+        mutexes: List[str],
+        reads_param: bool,
+        base_held: Tuple[str, ...],
+        threads: Set[str],
+        budget: List[int],
+    ) -> None:
+        """Seed a handler's own held locks and descend its synchronous chains.
+
+        ``base_held`` are locks already held when this handler is entered (e.g. a
+        Utils::Atomic handle held by the caller). ``own`` are the locks this
+        handler acquires itself. Each ``base_held`` lock is held while each
+        ``own`` lock is acquired, and the guarded mutex is held while an explicit
+        Os::Mutex it also locks is taken; a paramGet is a leaf acquisition of the
+        parameter lock under whatever is held.
+
+        An explicit mutex the handler takes is recorded as an acquisition edge
+        (base_held / guarded -> mutex) but is NOT threaded forward: its own held
+        span reaches only the ports ``_walk_lock_scopes`` seeds, not the rest of
+        the subtree. Only ``base_held`` and the guarded mutex are threaded.
+        """
+        name = entry.instance
+        label = [f"{entry} [entry]"]
+        guarded_id = self._lock_id(LockKind.GUARDED, name) if guarded else None
+        threaded: List[str] = [guarded_id] if guarded_id else []
+
+        # base_held is held while this handler's own locks (guarded + explicit
+        # mutexes) are acquired; the guarded mutex is held while an explicit mutex
+        # is acquired too.
+        for holder in base_held:
+            for lk in ([guarded_id] if guarded_id else []) + list(mutexes):
+                if holder != lk:
+                    self._record_edge(holder, lk, entry, label, threads)
+        if guarded_id is not None:
+            for lk in mutexes:
+                self._record_edge(guarded_id, lk, entry, label, threads)
+        if reads_param:
+            param = self._lock_id(LockKind.PARAM, name)
+            for holder in (*base_held, *threaded, *mutexes):
+                if holder != param:
+                    self._record_edge(holder, param, entry, label, threads)
+
+        # Thread only base_held + the guarded mutex; explicit mutexes are held
+        # over their own spans, seeded separately, so they are not carried here.
+        initial = tuple(dict.fromkeys((*base_held, *threaded)))
+        on_hop = self._on_hop(entry, threads)
+        for flow_entry in sorted(flow_entries):
+            self.truncated |= self.graph.walk_handler(
+                entry=entry,
+                flow_entry=flow_entry,
+                on_hop=on_hop,
+                initial_state=initial,
+                state_key=frozenset,
+                budget=budget,
+            )
+
+    def _model_lock_node(self, instance: str, model_lock_id: str) -> Optional[str]:
+        """Map a held-lock model id (``<guarded>`` / ``mutex:<m>`` / ``atomic:<m>``)
+        to this instance's lock-order-graph node id, registering its kind."""
+        if model_lock_id == "<guarded>":
+            return self._lock_id(LockKind.GUARDED, instance)
+        kind_str, _, member = model_lock_id.partition(":")
+        if kind_str == "mutex" and member:
+            return self._lock_id(LockKind.MUTEX, instance, member)
+        if kind_str == "atomic" and member:
+            return self._lock_id(LockKind.ATOMIC, instance, member)
+        return None
+
+    def _reachable_flow_entries(self, name: str, info: InstanceInfo):
+        """Yield ``(entry, flow_entry, threads)`` for every reachable handler.
+
+        Covers connected input-port handlers and the parameter hooks; used to find
+        Utils::Atomic handle scopes and re-entrant double-locks wherever they run.
+        """
+        seen: Set[Tuple[str, str]] = set()
+        for port_name in sorted(info.input_ports):
+            entry = PortKey(name, port_name)
+            if str(entry) not in self._connected:
+                continue
+            threads = self._entry_threads(entry)
+            for flow_entry in sorted(self._flow_entries(info, port_name)):
+                if (str(entry), flow_entry) not in seen:
+                    seen.add((str(entry), flow_entry))
+                    yield entry, flow_entry, threads
+        if info.cmd_port is not None:
+            entry = PortKey(name, info.cmd_port)
+            threads = self._entry_threads(entry)
+            for hook in ("param:updated", "param:loaded"):
+                if self.graph.flow.is_precise(info.component_name, hook):
+                    yield entry, hook, threads
+
+    def _walk_lock_scopes(self, name: str, info: InstanceInfo, budget: List[int]) -> None:
+        """Seed edges for the ports each held lock actually covers.
+
+        The held-lock model records, per handler and per lock (explicit Os::Mutex,
+        Utils::Atomic handle, or a this->lock() guarded span), the output ports
+        invoked while that lock is held over its real lexical extent. Each such
+        call reaches a destination while the lock is held, so it is entered with
+        that lock as ``base_held`` - the precise span, not the whole subtree. Also
+        records same-body nested-lock acquisitions.
+        """
+        component = info.component_name
+        for _entry, flow_entry, threads in self._reachable_flow_entries(name, info):
+            scoped = self.graph.flow.scoped_ports(component, flow_entry)
+            for model_lock_id, ports in sorted(scoped.items()):
+                lock_node = self._model_lock_node(name, model_lock_id)
+                if lock_node is None:
+                    continue
+                for out_port in sorted(ports):
+                    for dest in self.graph.destinations(name, out_port):
+                        self._seed_from_scope(lock_node, dest, threads, budget)
+            for pair in self.graph.flow.nested_locks(component, flow_entry):
+                holder = self._model_lock_node(name, pair[0])
+                acquired = self._model_lock_node(name, pair[1])
+                if holder is not None and acquired is not None:
+                    self._record_edge(
+                        holder,
+                        acquired,
+                        PortKey(name, flow_entry),
+                        [f"{name}.{flow_entry} [nested lock]"],
+                        threads,
+                    )
+
+    def _seed_from_scope(
+        self, lock_node: str, dest: PortKey, threads: Set[str], budget: List[int]
+    ) -> None:
+        """Enter ``dest`` with ``lock_node`` held, recording the edges. The lock is
+        held across the out-call and the destination's whole synchronous subtree,
+        so it is threaded forward from here (unlike a mutex merely acquired on a
+        hop, which is span-scoped and seeded from its own ports)."""
+        dest_info = self.instances.get(dest.instance)
+        if dest_info is None:
+            return
+        kinds = dest_info.input_ports.get(dest.port, set())
+        # An async destination queues the message; the held lock is released
+        # before it is serviced, so it does not nest.
+        if kinds and all(kind == SyncKind.ASYNC for kind in kinds):
+            return
+        guarded = SyncKind.GUARDED in kinds
+        flow_entries = self._flow_entries(dest_info, dest.port)
+        mutexes = self._entry_mutexes(dest.instance, dest_info.component_name, flow_entries)
+        self._seed_walk(
+            entry=dest,
+            flow_entries=flow_entries,
+            guarded=guarded,
+            mutexes=mutexes,
+            reads_param=self._entry_reads_param(dest_info.component_name, flow_entries),
+            base_held=(lock_node,),
+            threads=threads,
+            budget=budget,
+        )
+
+    def _hop_mutexes(self, hop: Hop) -> List[str]:
+        """The explicit Os::Mutex members the destination handler acquires on one
+        synchronous hop (its ``locks_taken``), as lock ids. Guarded is handled
+        separately (it alone is threaded across the subtree)."""
+        acquired: List[str] = []
+        dest_info = self.instances.get(hop.dest.instance)
+        if dest_info is not None:
+            for flow_entry in dest_info.flow_entries(hop.dest.port, hop.kind):
+                acquired.extend(
+                    self._lock_id(LockKind.MUTEX, hop.dest.instance, member)
+                    for member in self.graph.flow.facet(
+                        dest_info.component_name, flow_entry, "locks_taken"
+                    )
+                )
+        return list(dict.fromkeys(acquired))
+
+    def _hop_reads_param(self, hop: Hop) -> bool:
+        dest_info = self.instances.get(hop.dest.instance)
+        if dest_info is None:
+            return False
+        return any(
+            self.graph.flow.handler_reads_param(dest_info.component_name, flow_entry)
+            for flow_entry in dest_info.flow_entries(hop.dest.port, hop.kind)
+        )
 
     def _on_hop(self, entry: PortKey, threads: Set[str]):
-        """Build the lock policy callback for one guarded entry point"""
+        """Build the lock policy callback for one entry point"""
 
         def on_hop(hop: Hop):
-            held: Tuple[str, ...] = hop.state
+            held: Tuple[str, ...] = hop.state or ()
 
             if hop.kind == SyncKind.ASYNC:
                 # The message is queued; the chain ends here and the caller's
                 # locks are released before it is serviced.
                 return STOP
 
-            if hop.kind == SyncKind.SYNC:
-                # Runs on this thread, takes no mutex of its own.
-                return held
-
-            # Guarded: acquires the destination instance's mutex
-            if hop.dest.instance in held:
+            # Guarded self-deadlock: re-enter the destination's own guarded mutex.
+            guarded_here = (
+                self._lock_id(LockKind.GUARDED, hop.dest.instance)
+                if hop.kind == SyncKind.GUARDED
+                else None
+            )
+            if guarded_here is not None and guarded_here in held:
                 self._record_self_deadlock(entry, hop.dest, held, hop.path, threads)
                 return STOP
 
-            for holder in held:
-                self._record_edge(
-                    holder, hop.dest.instance, entry, hop.path, threads
-                )
+            # An explicit mutex the destination acquires is taken while the held
+            # locks are held (a holder->mutex edge), but it is NOT threaded on:
+            # its own held span reaches only the ports _walk_lock_scopes seeds.
+            for lk in self._hop_mutexes(hop):
+                if lk in held:
+                    continue
+                for holder in held:
+                    self._record_edge(holder, lk, entry, hop.path, threads)
 
+            # paramGet takes m_paramLock briefly (a leaf) under whatever is held.
+            if self._hop_reads_param(hop):
+                param = self._lock_id(LockKind.PARAM, hop.dest.instance)
+                if param not in held:
+                    for holder in held:
+                        if holder != param:
+                            self._record_edge(holder, param, entry, hop.path, threads)
+
+            if guarded_here is None or guarded_here in held:
+                # A pure sync passthrough (or a mutex-only / already-guarded hop):
+                # the chain stays on this thread with the current threaded locks.
+                return held
+
+            for holder in held:
+                self._record_edge(holder, guarded_here, entry, hop.path, threads)
             if len(held) >= self.max_lock_depth:
                 logger.debug(
                     f"  Max lock depth {self.max_lock_depth} reached at {hop.dest}"
                 )
                 self.truncated = True
                 return STOP
-
-            return (*held, hop.dest.instance)
+            return (*held, guarded_here)
 
         return on_hop
 
@@ -251,7 +568,11 @@ class GuardedPortAnalyzer:
         path: List[str],
         threads: Set[str],
     ) -> None:
-        """Record that ``holder``'s mutex is held while ``acquired``'s is taken"""
+        """Record that lock ``holder`` is held while lock ``acquired`` is taken"""
+        # A self-loop is not an ordering between two distinct locks; re-entering
+        # the same lock is handled by the self-deadlock / re-entrant checks.
+        if holder == acquired:
+            return
         if (holder, acquired) in self.suppressions:
             return
         existing = self.lock_edges.get((holder, acquired))
@@ -280,7 +601,7 @@ class GuardedPortAnalyzer:
         path: List[str],
         threads: Set[str],
     ) -> None:
-        """Record a chain that re-enters a mutex it already holds"""
+        """Record a chain that re-enters a guarded mutex it already holds"""
         if (dest.instance, dest.instance) in self.suppressions:
             return
         edge = LockEdge(
@@ -313,6 +634,54 @@ class GuardedPortAnalyzer:
                 detail=detail,
             )
         )
+
+    def _detect_atomic_reentrant(self) -> None:
+        """Flag a single full-expression that double-locks one mutex-backed atomic.
+
+        This is a self-deadlock with no cycle and no second thread: the second
+        locked handle re-locks a non-recursive Os::Mutex the first still holds.
+        Reported for a handler a real thread reaches, so dead code is not flagged.
+        """
+        for name in sorted(self.instances):
+            info = self.instances[name]
+            reentrant: Dict[str, Set[str]] = {}
+            for _entry, flow_entry, threads in self._reachable_flow_entries(name, info):
+                real = {t for t in threads if t.startswith(THREAD_ORIGIN_PREFIX)}
+                if not real:
+                    continue
+                for member in self.graph.flow.facet(
+                    info.component_name, flow_entry, "atomic_reentrant"
+                ):
+                    atomic = self._lock_id(LockKind.ATOMIC, name, member)
+                    if (atomic, atomic) in self.suppressions:
+                        continue
+                    reentrant.setdefault(atomic, set())
+                    reentrant[atomic] |= real
+            for atomic, real in sorted(reentrant.items()):
+                labels = ", ".join(sorted(self._thread_label(t) for t in real))
+                self.findings.append(
+                    Finding(
+                        kind=FindingKind.ATOMIC_REENTRANT,
+                        severity=Severity.ERROR,
+                        cycle=[atomic],
+                        edges=[
+                            LockEdge(
+                                holder=atomic,
+                                acquired=atomic,
+                                entry=PortKey(name, ""),
+                                witness=[],
+                                threads=set(real),
+                            )
+                        ],
+                        detail=(
+                            f"{atomic} is locked twice in one full-expression (two "
+                            f"handles on the same mutex-backed Utils::Atomic, or a "
+                            f"re-entry while a handle is held). Os::Mutex is not "
+                            f"recursive, so the second acquisition self-deadlocks "
+                            f"whenever the statement runs (threads: {labels})."
+                        ),
+                    )
+                )
 
     # ------------------------------------------------------------------
     # Cycle detection
@@ -439,14 +808,25 @@ class GuardedPortAnalyzer:
             for t2 in real_sets[j]
         )
         order = " -> ".join([*cycle, cycle[0]])
+        kinds = self._cycle_lock_kinds(cycle)
+        # A cycle that is purely guarded-port mutexes is the classic ABBA; one
+        # that spans an explicit mutex, m_paramLock or a Utils::Atomic handle is
+        # the generalized lock-order variant, carrying its own code.
+        spans_extra = kinds - {LockKind.GUARDED}
+        kinds_phrase = ", ".join(sorted(str(k) for k in kinds))
 
         if distinct_possible:
+            # Every lock kind is now held over a precisely recovered span - the
+            # guarded-port mutex across the guarded handler body, an explicit
+            # Os::Mutex / Utils::Atomic handle over its lexical extent, the param
+            # lock only as a leaf - so a cycle two distinct threads can drive in
+            # opposite orders is a proven deadlock (ERROR), not an approximation.
             return (
-                FindingKind.ABBA,
+                (FindingKind.LOCK_ORDER_ABBA if spans_extra else FindingKind.ABBA),
                 Severity.ERROR,
-                f"Lock order cycle {order}. Different threads can take these "
-                f"mutexes in opposite orders, so the chains can deadlock against "
-                f"each other.",
+                f"Lock order cycle {order} (locks: {kinds_phrase}). Different "
+                f"threads can take these locks in opposite orders, so the chains "
+                f"can deadlock against each other.",
             )
 
         real = sorted(set().union(*real_sets)) if real_sets else []
@@ -468,6 +848,10 @@ class GuardedPortAnalyzer:
             if edge is not None:
                 edges.append(edge)
         return edges
+
+    def _cycle_lock_kinds(self, cycle: List[str]) -> Set[LockKind]:
+        """The set of lock kinds the nodes of a cycle span."""
+        return {self.lock_kinds.get(node, LockKind.GUARDED) for node in cycle}
 
     def detect_cycles(self) -> None:
         """Turn lock-order cycles into findings"""
@@ -528,7 +912,10 @@ class GuardedPortAnalyzer:
             return EdgeWitness(edge.entry, list(edge.witness), set(edge.threads))
 
         chosen = [shortest(edge) for edge in finding.edges]
-        if finding.kind != FindingKind.ABBA or len(finding.edges) < 2:
+        if (
+            finding.kind not in (FindingKind.ABBA, FindingKind.LOCK_ORDER_ABBA)
+            or len(finding.edges) < 2
+        ):
             return chosen
 
         def real(threads: Set[str]) -> Set[str]:
@@ -574,9 +961,17 @@ class GuardedPortAnalyzer:
         else:
             flow_label = "C++ handler flow"
             flow_summary = "not required" if not flow.is_empty else "not available"
+        kind_counts = Counter(self.lock_kinds.values())
+        nodes_summary = str(len(self.lock_kinds))
+        spanned = [k for k in LockKind if kind_counts.get(k)]
+        if spanned:
+            nodes_summary += " (" + ", ".join(
+                f"{kind_counts[k]} {k}" for k in spanned
+            ) + ")"
         summary_rows = (
             ("Component instances", str(len(self.instances))),
             ("Instances with guarded ports", str(len(guarded))),
+            ("Lock-order nodes", nodes_summary),
             ("Lock-order edges", str(len(self.lock_edges))),
             (flow_label, flow_summary),
             ("Findings", str(len(self.findings))),
@@ -599,21 +994,25 @@ class GuardedPortAnalyzer:
         ordered = sorted(
             self.findings, key=lambda f: (-f.severity.rank, f.kind.value, f.cycle)
         )
-        for i, finding in enumerate(ordered, start=1):
+        lines.extend(rules.legend(KIND_CODE.get(f.kind, "") for f in ordered))
+        lines.append("")
+        for finding in ordered:
+            order = " -> ".join([*finding.cycle, finding.cycle[0]])
             lines.append("-" * 72)
             lines.append(
-                f"[{i}] {finding.severity.value.upper()}: {finding.kind} "
-                f"({' -> '.join([*finding.cycle, finding.cycle[0]])})"
+                rules.headline(
+                    finding.severity.value.upper(),
+                    KIND_CODE.get(finding.kind, ""),
+                    order,
+                )
             )
             lines.append("-" * 72)
-            lines.append(f"  {finding.detail}")
-            lines.append("")
+            kinds = self._cycle_lock_kinds(finding.cycle)
+            lines.append(f"  locks: {', '.join(sorted(str(k) for k in kinds))}")
             witnesses = self._witnesses_to_show(finding)
             for edge, shown in zip(finding.edges, witnesses, strict=True):
-                lines.append(
-                    f"  While holding {edge.holder}, locks {edge.acquired}:"
-                )
-                lines.append(f"    entry:   {shown.entry}")
+                lines.append(f"  hold {edge.holder}, lock {edge.acquired}")
+                lines.append(f"    entry: {shown.entry}")
                 # Show every thread that reaches this edge (the union across all
                 # its entries); only real <thread:...> ones interleave, and
                 # <unknown> is latent, so summarize any non-thread token.
@@ -644,10 +1043,17 @@ class GuardedPortAnalyzer:
                 }
                 for name, info in sorted(self.instances.items())
             },
+            "lock_nodes": {
+                node: str(kind) for node, kind in sorted(self.lock_kinds.items())
+            },
             "lock_edges": [
                 {
                     "holder": edge.holder,
+                    "holder_kind": str(self.lock_kinds.get(edge.holder, LockKind.GUARDED)),
                     "acquired": edge.acquired,
+                    "acquired_kind": str(
+                        self.lock_kinds.get(edge.acquired, LockKind.GUARDED)
+                    ),
                     "entry": str(edge.entry),
                     "threads": sorted(edge.threads),
                     "witness": edge.witness,
@@ -659,8 +1065,12 @@ class GuardedPortAnalyzer:
             "findings": [
                 {
                     "kind": str(finding.kind),
+                    "code": KIND_CODE.get(finding.kind, ""),
                     "severity": str(finding.severity),
                     "cycle": finding.cycle,
+                    "lock_kinds": sorted(
+                        str(k) for k in self._cycle_lock_kinds(finding.cycle)
+                    ),
                     "detail": finding.detail,
                     "edges": [
                         {
@@ -721,9 +1131,10 @@ class GuardedPortAnalyzer:
 
         self.build_lock_graph()
         self.detect_cycles()
+        self._detect_atomic_reentrant()
         logger.info(
-            f"Lock-order graph: {len(self.lock_edges)} edges, "
-            f"{len(self.findings)} findings"
+            f"Lock-order graph: {len(self.lock_kinds)} nodes, "
+            f"{len(self.lock_edges)} edges, {len(self.findings)} findings"
         )
         return self.findings
 

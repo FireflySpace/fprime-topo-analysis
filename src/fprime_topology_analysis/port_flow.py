@@ -42,12 +42,35 @@ logger = logging.getLogger(__name__)
 # v2 adds per-component `tasks` (Os::Task threads a component spawns itself).
 # v3 adds per-handler `input_asserts` (FW_ASSERT sites tainted by a handler arg).
 # v4 adds per-handler `tlm_writes`/`events_emitted` (declared-but-dead detection).
-FLOW_FORMAT_VERSION = 4
+# v5 reworks `input_asserts` to clang decl/type taint, with a resolved `source`.
+# v6 adds per-handler `looped_ports` (output arrays driven in a loop vs a single
+# computed index - sizes queue fan-out through a run-time-routed port array).
+# v7 adds per-handler lock-context facts for the deadlock analysis: `reads_param`
+# (calls paramGet_<NAME>, so it takes m_paramLock), `atomic_scoped_ports` (output
+# ports invoked while a Utils::Atomic handle holds that atomic's mutex, keyed by
+# member) and `atomic_reentrant` (atomics double-locked in one full-expression).
+# v8 adds `allocations`: per-handler the heap-allocation sites reachable in its
+# call closure, a whole-component `allocations` aggregate, and per-task
+# `allocations` - the dynamic-allocation FSW audit.
+# v9 replaces the atomic-only lock facts with one held-lock model: `scoped_ports`
+# (lock id -> ports held across it, for every lock kind - the deadlock lock-order
+# edges), `held_locks` (the lock ids a handler holds while touching state - the
+# data-race coordination set) and `nested_locks`. m_paramLock is leaf-only (never
+# held across parameterUpdated).
+# v10 adds a top-level `priority_inheritance` bool (whether the linked Os mutex
+# sets PTHREAD_PRIO_INHERIT - bounds priority-inversion / rate-group waits) and a
+# per-handler `blocking_calls` facet (blocking/expensive calls in the closure -
+# file I/O, blocking third-party calls - a rate-group critical-section cost signal);
+# destructors are now walked, so their allocation sites are captured too.
+# v11 attributes tlmWrite_/log_ emits to the DECLARING component (the helper's
+# semantic_parent) so the whole-component tlm_writes/events_emitted aggregate
+# credits an emit made through a delegate back-pointer to the right component.
+FLOW_FORMAT_VERSION = 11
 
 
 # F' implementation classes do not have to match the FPP component name. The
-# common conventions append one of these suffixes, e.g. FPP Svc.CommandDispatcher
-# is implemented by C++ Svc::CommandDispatcherImpl.
+# common conventions append one of these suffixes, e.g. FPP Svc.TlmChan
+# is implemented by C++ Svc::TlmChanImpl.
 IMPL_CLASS_SUFFIXES = ("", "Impl", "ComponentImpl", "ComponentImp")
 
 
@@ -72,6 +95,14 @@ class PortFlowMap:
         self.data = data or {}
         # C++-style component name -> handler entry -> record
         self.components: Dict[str, dict] = self.data.get("components", {})
+        # Whether the linked Os mutex implementation inherits priority
+        # (PTHREAD_PRIO_INHERIT). True/False when the build's Os mutex source was
+        # found and scanned, None when undetermined (no flow map, or the Os layer
+        # was not in the compilation). The priority-inversion and rate-group
+        # checks read this to bound an otherwise-unbounded wait.
+        self.priority_inheritance: Optional[bool] = self.data.get(
+            "priority_inheritance"
+        )
         self.strict = strict
         self.stats_precise = 0
         self.stats_conservative = 0
@@ -156,6 +187,19 @@ class PortFlowMap:
         drives. Empty when the C++ was not analyzed or none were found."""
         record = self._component_record(component)
         return record.get("tasks", []) if record else []
+
+    def handler_entries(self, component: str) -> List[str]:
+        """Every handler entry key the flow map records for a component: input-port
+        names, ``cmd:<MNEMONIC>`` commands, internal-interface handlers and the
+        parameter hooks (``param:updated`` / ``param:loaded``).
+
+        These are exactly the runtime entry points - the closures the extractor
+        resolved from real call sites - as opposed to constructors and
+        init*/configure* setup, which are not handler entries. The dynamic-
+        allocation check uses this to decide which allocation sites lie on a
+        runtime path. Empty when the C++ was not analyzed."""
+        record = self._component_record(component)
+        return sorted((record or {}).get("handlers", {}).keys())
 
     def outputs_for(
         self,
@@ -243,6 +287,52 @@ class PortFlowMap:
         dispatchCurrentMessages) - i.e. it is a queued component's pump."""
         record = self._lookup(component, entry)
         return bool(record and record.get("pumps_queue", False))
+
+    def handler_reads_param(self, component: str, entry: str) -> bool:
+        """Whether this handler calls paramGet_<NAME>, which takes m_paramLock.
+
+        The deadlock analysis treats it as a brief (leaf) acquisition of the
+        parameter lock while the handler's other locks are held - the reverse of
+        the parameterUpdated hook, which holds m_paramLock across its own calls.
+        """
+        record = self._lookup(component, entry)
+        return bool(record and record.get("reads_param", False))
+
+    def scoped_ports(self, component: str, entry: str) -> Dict[str, List[str]]:
+        """Output ports invoked while a lock is held, keyed by lock id.
+
+        The lock id is ``<guarded>`` (a this->lock() span), ``mutex:<Owner::m>``
+        (an Os::ScopeLock / m.lock() span) or ``atomic:<Owner::m>`` (a
+        Utils::Atomic handle scope). Each listed port is invoked with that lock
+        held, so it is a lock-order edge from the lock. Empty when the handler
+        holds no lock across a call."""
+        record = self._lookup(component, entry)
+        if record is None:
+            return {}
+        scoped = record.get("scoped_ports", {})
+        return {lock_id: list(ports) for lock_id, ports in scoped.items()}
+
+    def held_locks(self, component: str, entry: str) -> List[str]:
+        """The lock ids this handler's closure holds while touching component state.
+
+        A this->lock() span resolves to ``<guarded>``, an Os::ScopeLock / m.lock()
+        to ``mutex:<Owner::m>``, a Utils::Atomic handle to ``atomic:<Owner::m>``.
+        Consumed by the data-race check: two handlers are synchronized on a member
+        iff a common held lock covers both. The guarded input-port mutex a guarded
+        handler holds over its whole body is a topology fact (the port kind), so
+        the check adds it; this carries the explicit locks the C++ makes visible."""
+        record = self._lookup(component, entry)
+        if record is None:
+            return []
+        return list(record.get("held_locks", []))
+
+    def nested_locks(self, component: str, entry: str) -> List[List[str]]:
+        """``[holder, acquired]`` lock-id pairs a handler takes nested (the
+        acquired lock's acquisition point lies within the holder's span)."""
+        record = self._lookup(component, entry)
+        if record is None:
+            return []
+        return [list(pair) for pair in record.get("nested_locks", [])]
 
     def summary(self) -> str:
         """One-line description of how much precision was available"""

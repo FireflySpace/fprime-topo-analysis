@@ -27,7 +27,7 @@ class SelfSyncComponentBase {
     } m_guarded;
     // A named type whose mutable state is an atomic; the rest is set once. A
     // member of it self-synchronizes on access just like the mutex-packaging
-    // struct - this is the ConfigHelper-with-atomic-index shape.
+    // struct - this is the config-struct-with-atomic-index shape.
     struct AtomicPacked {
         Utils::Atomic<int> count;
         int label;

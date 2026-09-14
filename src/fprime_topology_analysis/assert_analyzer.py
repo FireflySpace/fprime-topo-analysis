@@ -8,28 +8,34 @@ falsify is not a correctness bug but an availability (DoS) hazard: a crafted
 command, a malformed frame, or an out-of-range parameter reboots the vehicle.
 
 This tool joins two facts. The C++ extractor (``component_call_graph.py``)
-records, per handler, the ``FW_ASSERT`` sites whose condition references one of
-the handler's own parameters - the external-input surface (a command arg, a
-``Fw::Buffer``, an index/size). The topology graph says how that handler is
-reached. Each such assert is then classified by *how* the input arrives:
+records, per handler, the ``FW_ASSERT`` sites whose condition an external input
+can falsify, decided on resolved clang declarations and types (not identifier
+text): a use of a handler parameter or a value derived from one, a buffer
+*payload* read, or a ``paramGet_<NAME>`` result. A buffer *metadata* accessor
+(``getData()``/``getSize()``/``getContext()``) is FSW-set, not attacker payload,
+so it does not taint. Each assert carries a resolved ``source``. The topology
+graph says how that handler is reached. Each assert is then classified by *how*
+the input arrives:
 
 * **cmd** - the handler is a command (entry ``cmd:<MNEMONIC>``). An operator can
   trip it, but only over an authenticated command link, so it is a warning.
-* **ByteStream** - a data handler whose port carries a buffer / deframed bytes.
+* **ByteStream** - a payload read (or a tainted value on a buffer-typed port).
   When the port is reachable from an external-facing producer (a deframer,
   byte-stream driver, or com stub), an *unauthenticated* attacker can trip it,
   so it is ranked highest (error).
-* **param / input** - any other reached input port carrying a tainted value.
+* **param** - the condition depends on a ``paramGet_<NAME>`` result (a
+  ground-set, authenticated FSW parameter).
+* **input** - any other reached input port carrying a tainted value.
 
 Findings are ranked unauthenticated-first, each with the component, handler,
 file:line, condition, taint source, and the threads that reach it.
 
-Known v1 limitation: taint is a *direct* parameter reference. A value derived
-through a local (``frameSize = scanPos + 1`` off a buffer) is not tracked, so a
-buffer-derived assert can be missed; and a parameter-value assert inside
-``parameterUpdated`` reads a local from ``paramGet_*``, not the handler's ``id``
-argument, so param-set taint is under-reported. Both are the safe direction
-(under-report, never a false FATAL claim).
+The taint is decl/type based, so a struct field that merely shares a
+parameter's name does not match, and buffer metadata accessors are separated
+from payload reads. Dataflow through locals is followed one derivation at a time
+(a local initialized from - or deserialized out of - a tainted value inherits
+its taint); an assert whose taint only arrives through an unmodelled path is
+still missed, the safe direction (under-report, never a false FATAL claim).
 """
 
 import argparse
@@ -39,7 +45,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from . import cli
+from . import cli, rules
 from .checks import Check
 from .port_flow import UnresolvedFlowError
 from .topology_graph import (
@@ -57,6 +63,19 @@ SOURCE_CMD = "cmd"
 SOURCE_PARAM = "param"
 SOURCE_INPUT = "input"
 SOURCE_ORDER = {SOURCE_BYTESTREAM: 0, SOURCE_CMD: 1, SOURCE_PARAM: 2, SOURCE_INPUT: 3}
+
+# The stable rule code per taint source; the source class is the headline signal.
+SOURCE_CODE = {
+    SOURCE_BYTESTREAM: rules.FTA_ASSERT_BYTESTREAM,
+    SOURCE_CMD: rules.FTA_ASSERT_CMD,
+    SOURCE_PARAM: rules.FTA_ASSERT_PARAM,
+    SOURCE_INPUT: rules.FTA_ASSERT_INPUT,
+}
+
+
+def code_for(source: str) -> str:
+    """The FTA rule code for a taint source."""
+    return SOURCE_CODE[source]
 
 # FPP port-type substrings that carry byte-stream / buffer payloads. Matched on
 # the type name (Fw.BufferSend, Drv.ByteStreamData, Fw.Com, Fw.ComBuffer, ...).
@@ -128,10 +147,21 @@ def is_external_facing(instance: str, component: str) -> bool:
     return any(hint in text for hint in EXTERNAL_FACING_HINTS)
 
 
-def classify_source(info, port: str, entry: str) -> str:
-    """The taint source for a handler with an input-tainted assert."""
+def classify_source(info, port: str, entry: str, resolved: Optional[str] = None) -> str:
+    """The taint source for one input-tainted assert site.
+
+    A command handler's assert is a command (authenticated link) whatever the
+    condition depends on. Otherwise the extractor's resolved condition source is
+    authoritative: a byte-stream payload read, or a paramGet_<NAME> result. A
+    plain tainted input value is byte-stream when it arrives on a buffer-typed
+    port, else generic input. ``resolved`` is None only for a text-fallback
+    assert (an older/opaque extraction), which degrades to the port-type rule."""
     if entry.startswith("cmd:"):
         return SOURCE_CMD
+    if resolved == "bytestream":
+        return SOURCE_BYTESTREAM
+    if resolved == "param":
+        return SOURCE_PARAM
     port_type = info.port_types.get(port, "")
     if any(sub in port_type for sub in BYTE_STREAM_PORT_TYPES):
         return SOURCE_BYTESTREAM
@@ -194,27 +224,26 @@ def analyze(graph: TopologyGraph) -> List[AssertFinding]:
             if not asserts:
                 continue
 
-            source = classify_source(info, port, entry)
             external = _external_origins(graph, name, port)
             reaching = _reaching_labels(graph, name, port)
-            severity = severity_for(source, external)
-            findings.extend(
-                AssertFinding(
-                    instance=name,
-                    component=component,
-                    handler=entry,
-                    port=port,
-                    file=site.get("file", ""),
-                    line=int(site.get("line", 0)),
-                    cond=site.get("cond", ""),
-                    source=source,
-                    severity=severity,
-                    reaching=reaching,
-                    external=external,
-                    params=list(site.get("params", [])),
+            for site in asserts:
+                source = classify_source(info, port, entry, site.get("source"))
+                findings.append(
+                    AssertFinding(
+                        instance=name,
+                        component=component,
+                        handler=entry,
+                        port=port,
+                        file=site.get("file", ""),
+                        line=int(site.get("line", 0)),
+                        cond=site.get("cond", ""),
+                        source=source,
+                        severity=severity_for(source, external),
+                        reaching=reaching,
+                        external=external,
+                        params=list(site.get("params", [])),
+                    )
                 )
-                for site in asserts
-            )
     return findings
 
 
@@ -251,7 +280,7 @@ def _group(
     return groups
 
 
-def _taint_line(finding: AssertFinding) -> str:
+def taint_line(finding: AssertFinding) -> str:
     args = ", ".join(finding.params) if finding.params else "(argument)"
     kinds = {
         SOURCE_CMD: "command argument",
@@ -262,27 +291,34 @@ def _taint_line(finding: AssertFinding) -> str:
     return f"taint: {kinds[finding.source]} {args}"
 
 
-def _exposure_line(group: List[AssertFinding]) -> str:
-    """One line explaining who can trip the assert, across the group's instances."""
+def source_line(group: List[AssertFinding]) -> str:
+    """The taint-source line - the headline signal, foregrounded over the thread:
+    a byte-stream reachable from an external producer is an unauthenticated reboot,
+    the worst case."""
     source = group[0].source
     external = sorted({label for f in group for label in f.external})
     if source == SOURCE_CMD:
-        return "exposure: authenticated command"
+        return "source: command (authenticated)"
     if source == SOURCE_BYTESTREAM:
         if external:
-            return f"exposure: unauthenticated byte stream via {', '.join(external)}"
-        return "exposure: byte-stream/buffer input (external producer not identified)"
+            return f"source: ByteStream (unauth)  via {', '.join(external)}"
+        return "source: ByteStream (external producer not identified)"
+    if source == SOURCE_PARAM:
+        return "source: parameter (authenticated)"
     if external:
-        return f"exposure: reachable from external driver via {', '.join(external)}"
-    return "exposure: internal input only"
+        return f"source: input  via {', '.join(external)}"
+    return "source: input (internal only)"
 
 
 def _render_group(
     group: List[AssertFinding], per_instance: bool
 ) -> List[str]:
-    """One entry under its component section: the assert, taint and exposure."""
+    """One terse entry under its component section: the assert wrapped as an
+    FW_ASSERT, then the taint source (foregrounded), taint, and reaching threads
+    (secondary detail)."""
     representative = group[0]
     severity = _max_severity(group).value.upper()
+    code = code_for(representative.source)
     instances = sorted({f.instance for f in group})
 
     if per_instance:
@@ -293,10 +329,10 @@ def _render_group(
         tag = f"{len(instances)} instances"
 
     out = [
-        f"  [{severity}] {representative.handler}  ({representative.source})  ({tag})",
-        f"    {representative.cond}   ({representative.file}:{representative.line})",
-        f"    {_taint_line(representative)}",
-        f"    {_exposure_line(group)}",
+        "  " + rules.headline(severity, code, representative.handler, f"({tag})"),
+        f"    FW_ASSERT({representative.cond})  {representative.file}:{representative.line}",
+        f"    {source_line(group)}",
+        f"    {taint_line(representative)}",
     ]
     if not per_instance and len(instances) > 1:
         listed = ", ".join(instances[:8])
@@ -342,6 +378,9 @@ def format_report(
         lines.append("")
         return "\n".join(lines)
 
+    lines.extend(rules.legend(code_for(f.source) for f in findings))
+    lines.append("")
+
     # Rank: worst severity first, then unauthenticated sources first.
     def group_sort_key(item: Tuple[_GroupKey, List[AssertFinding]]):
         (component, source, handler, line, _cond), members = item
@@ -368,6 +407,7 @@ def to_json(findings: List[AssertFinding]) -> str:
                 {
                     "instance": f.instance,
                     "component": f.component,
+                    "code": code_for(f.source),
                     "handler": f.handler,
                     "port": f.port,
                     "file": f.file,

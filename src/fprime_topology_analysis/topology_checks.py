@@ -10,7 +10,7 @@ import json
 import logging
 from typing import List
 
-from . import cli
+from . import cli, rules
 from .checks import CHECKS, Finding, run_checks
 from .port_flow import UnresolvedFlowError
 from .topology_graph import Severity
@@ -58,6 +58,9 @@ def format_report(findings: List[Finding], skipped: List[str], graph) -> str:
         lines.append("")
         return "\n".join(lines)
 
+    lines.extend(rules.legend(f.code for f in findings))
+    lines.append("")
+
     ordered = sorted(
         findings, key=lambda f: (-f.severity.rank, f.check, f.subject)
     )
@@ -68,8 +71,11 @@ def format_report(findings: List[Finding], skipped: List[str], graph) -> str:
             lines.append("-" * 72)
             lines.append(finding.check)
             lines.append("-" * 72)
-        lines.append(f"  [{finding.severity.value.upper()}] {finding.subject}")
-        lines.append(f"    {finding.message}")
+        lines.append(
+            "  " + rules.headline(
+                finding.severity.value.upper(), finding.code, finding.subject
+            )
+        )
         lines.extend(f"      {item}" for item in finding.evidence)
         lines.append("")
     return "\n".join(lines)
@@ -91,7 +97,11 @@ def run(args) -> int:
     if args.list_checks:
         for check in CHECKS:
             needs = " (needs C++ analysis)" if check.requires_flow else ""
-            print(f"{check.id:26} {check.name}{needs}")
+            codes = ", ".join(
+                code for code, r in sorted(rules.RULES.items()) if r.analysis == check.id
+            )
+            suffix = f"  [{codes}]" if codes else ""
+            print(f"{check.id:26} {check.name}{needs}{suffix}")
         return 0
 
     selected = set(args.checks.split(",")) if args.checks else None
@@ -119,6 +129,7 @@ def run(args) -> int:
                     "findings": [
                         {
                             "check": f.check,
+                            "code": f.code,
                             "severity": str(f.severity),
                             "subject": f.subject,
                             "message": f.message,

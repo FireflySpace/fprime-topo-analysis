@@ -6,6 +6,7 @@ it without holding the component mutex". These tests pin the three ways an
 access pattern is safe, so the check does not drift into reporting them.
 """
 
+from fprime_topology_analysis import rules
 from fprime_topology_analysis.checks import (
     DataRace,
     MemberAccess,
@@ -69,7 +70,7 @@ def test_write_from_two_threads_is_a_race():
     assert finding.subject == "inst.m_injectError"
     # The evidence names the threads (unwrapped); the instance's own thread shows
     # as "self" rather than repeating the instance name.
-    assert finding.evidence[0] == "threads reaching this member: driver, self"
+    assert finding.evidence[0] == "threads (2): driver, self"
 
 
 def test_command_registration_write_is_not_a_race():
@@ -81,31 +82,34 @@ def test_command_registration_write_is_not_a_race():
     from fprime_topology_analysis.checks import CMD_REG_TYPE
 
     info = SimpleNamespace(
-        component_name="Svc.CommandDispatcher",
+        component_name="RegTest.Dispatcher",
         input_ports={
-            "compCmdReg": {SyncKind.GUARDED},
-            "seqCmdBuff": {SyncKind.SYNC},
+            "cmdReg": {SyncKind.GUARDED},
+            "seqIn": {SyncKind.SYNC},
         },
-        port_types={"compCmdReg": CMD_REG_TYPE, "seqCmdBuff": "Fw.Com"},
+        port_types={"cmdReg": CMD_REG_TYPE, "seqIn": "Fw.Com"},
         flow_entries=lambda port, _kind: [port],
+        # No parameter hooks exercised here; the param-hook path early-returns.
+        cmd_port=None,
     )
     facets = {
-        ("compCmdReg", "fields_written"): ["C::m_entryTable"],
-        ("seqCmdBuff", "fields_read"): ["C::m_entryTable"],
+        ("cmdReg", "fields_written"): ["C::m_entryTable"],
+        ("seqIn", "fields_read"): ["C::m_entryTable"],
     }
     graph = SimpleNamespace(
         trampoline_entries=lambda _name: set(),
         threads_reaching=lambda _port: {"<thread:x>"},
         flow=SimpleNamespace(
-            facet=lambda _comp, entry, name: facets.get((entry, name), [])
+            facet=lambda _comp, entry, name: facets.get((entry, name), []),
+            held_locks=lambda _comp, _entry: [],
         ),
     )
 
-    access = DataRace()._access_map(graph, "cmdDisp", info)
+    access = DataRace()._access_map(graph, "dispatcher", info)
 
     # The registration write is dropped; only the runtime read is recorded.
     assert [a.writes for a in access["C::m_entryTable"]] == [False]
-    assert DataRace().classify("cmdDisp", "C::m_entryTable", access["C::m_entryTable"]) is None
+    assert DataRace().classify("dispatcher", "C::m_entryTable", access["C::m_entryTable"]) is None
 
 
 def test_evidence_caps_a_huge_thread_fan_in():
@@ -122,14 +126,24 @@ def test_evidence_caps_a_huge_thread_fan_in():
     assert _thread_list({"<thread:a>", "<thread:b>"}) == "a, b"
 
 
-def test_unattributed_caller_is_not_a_second_thread():
-    """<unknown> - an unconnected or unattributed caller - must not stand in for
-    a second thread; a member one real thread writes is not a race."""
+def test_unattributed_caller_is_not_a_proven_race():
+    """<unknown> - an unattributed caller - must never stand in for a second
+    thread in the PROVEN-race gate (that manufactured the old false positives).
+
+    Stage 2 no longer *silently drops* it, though: a member one real thread
+    writes plus an accessor reached only by <unknown> is surfaced at the INFO
+    'latent (thread unresolved)' tier, so a real hazard whose second thread is
+    unattributed is not lost - without joining the WARNING pile."""
     accesses = [
         MemberAccess("run", SyncKind.SYNC, frozenset({"<thread:x>"}), True),
         MemberAccess("drv", SyncKind.SYNC, frozenset({UNKNOWN_THREAD}), True),
     ]
-    assert DataRace().classify("inst", "C::m_v", accesses) is None
+    finding = DataRace().classify("inst", "C::m_v", accesses)
+    # Not the proven-race WARNING - it is the latent INFO tier.
+    assert finding is not None
+    assert finding.severity == Severity.INFO
+    assert finding.code == rules.FTA_DATA_RACE_LATENT
+    assert finding.code != rules.FTA_DATA_RACE
 
 
 def test_finding_lists_writers_and_readers_with_their_threads():
@@ -170,7 +184,120 @@ def test_real_ref_race_is_found(model_builder):
     findings = DataRace().run(graph)
 
     for finding in findings:
-        assert finding.evidence[0].startswith("threads reaching this member")
+        assert finding.evidence[0].startswith("threads (")
+
+
+def test_alias_and_array_writes_via_helper_are_raced(model_builder, flow_map_builder):
+    """End to end: the RaceAlias fixture's dataIn mutates m_sequenceCounters only
+    through a helper via a reference alias to an array element, and is reached by
+    two threads in data_race_alias.fpp. With the extractor's alias/array-element
+    write fix, that member (and a direct m_arr[i] store) now shows as a two-thread
+    race - the reference-alias write miss."""
+    flow = PortFlowMap(flow_map_builder("RaceAlias.cpp"))
+    graph = TopologyGraph(model_builder("data_race_alias"), flow=flow).load()
+
+    raced = {f.subject for f in DataRace().run(graph)}
+
+    assert "RegTest.framer.m_sequenceCounters" in raced  # reference-alias-in-helper
+    assert "RegTest.framer.m_directCounts" in raced        # direct member-array store
+    assert "RegTest.framer.m_framesProcessed" in raced     # direct write (baseline)
+
+
+def test_param_hook_lock_does_not_combine_with_the_guarded_mutex():
+    """A guarded handler holds the component (guarded-port) mutex; parameterUpdated
+    holds m_paramLock. Different locks, so they do not mutually exclude - a member
+    both write is a race, even though each access is itself 'locked'. This is the
+    self-sync fix that stops the guarded mutex from covering the param hook."""
+    from fprime_topology_analysis.checks import PARAM_LOCK
+
+    accesses = [
+        MemberAccess("comRead", SyncKind.GUARDED, frozenset({"<thread:drv>"}), True),
+        MemberAccess(
+            "parameterUpdated",
+            SyncKind.SYNC,
+            frozenset({"<thread:cmdSrc>"}),
+            True,
+            locks=(PARAM_LOCK,),
+        ),
+    ]
+    finding = DataRace().classify("tee", "C::m_container", accesses)
+
+    assert finding is not None
+    assert finding.severity == Severity.WARNING
+    # Two hooks that both run under m_paramLock, by contrast, are serialized.
+    both_param = [
+        MemberAccess("a", SyncKind.SYNC, frozenset({"<thread:x>"}), True, (PARAM_LOCK,)),
+        MemberAccess("b", SyncKind.SYNC, frozenset({"<thread:y>"}), True, (PARAM_LOCK,)),
+    ]
+    assert DataRace().classify("tee", "C::m_container", both_param) is None
+
+
+def test_async_pumped_under_guarded_shares_the_guarded_mutex():
+    """An async handler pumped from a guarded handler runs with the guarded mutex
+    held, so its write and a guarded reader on another thread are serialized - an
+    async handler pumped from a guarded tick. The same handler pumped from a SYNC
+    handler holds no lock, so it is a race. The distinction is exactly the injected
+    guarded lock."""
+    from fprime_topology_analysis.checks import GUARDED_LOCK
+
+    under_guarded = [
+        MemberAccess("tick", SyncKind.GUARDED, frozenset({"<thread:cmd>"}), False),
+        MemberAccess(
+            "recv", SyncKind.ASYNC, frozenset({"<thread:rg>"}), True,
+            locks=(GUARDED_LOCK,),  # pumped under the guarded tick
+        ),
+    ]
+    assert DataRace().classify("gp", "C::m_accum", under_guarded) is None
+
+    under_sync = [
+        MemberAccess("read", SyncKind.GUARDED, frozenset({"<thread:cmd>"}), False),
+        MemberAccess("recv", SyncKind.ASYNC, frozenset({"<thread:rg>"}), True),
+    ]
+    finding = DataRace().classify("hz", "C::m_accum", under_sync)
+    assert finding is not None and finding.severity == Severity.WARNING
+
+
+def test_pump_held_locks_are_the_guarded_mutex_only_for_a_guarded_pump():
+    """_pump_held_locks gives the guarded mutex when the queue is pumped from a
+    guarded handler, and nothing when pumped from a sync handler."""
+    from types import SimpleNamespace
+
+    from fprime_topology_analysis.checks import GUARDED_LOCK
+
+    def info(pump_kind):
+        return SimpleNamespace(
+            is_queued=True,
+            input_ports={"schedIn": {pump_kind}, "dataIn": {SyncKind.ASYNC}},
+            flow_entries=lambda port, _kind: [port],
+            component_name="C",
+        )
+
+    graph = SimpleNamespace(
+        flow=SimpleNamespace(
+            handler_pumps_queue=lambda _c, entry: entry == "schedIn"
+        )
+    )
+
+    assert DataRace._pump_held_locks(graph, info(SyncKind.GUARDED)) == frozenset(
+        {GUARDED_LOCK}
+    )
+    assert DataRace._pump_held_locks(graph, info(SyncKind.SYNC)) == frozenset()
+
+
+def test_param_hook_touch_is_raced_against_guarded_port(
+    model_builder, flow_map_builder
+):
+    """End to end: parameterUpdated is reached from the SET_<PARAM> command path,
+    so its touch of a plain member runs on the command thread (cmdSrc) under
+    m_paramLock - not the guarded-port mutex the com-read path (comSrc thread)
+    holds. Two threads, two different locks, one plain member: a race the port
+    model alone misses."""
+    flow = PortFlowMap(flow_map_builder("ParamHookRace.cpp"))
+    graph = TopologyGraph(model_builder("param_hook_race"), flow=flow).load()
+
+    raced = {f.subject for f in DataRace().run(graph)}
+
+    assert "RegTest.tee.m_container" in raced
 
 
 def _handler(ports, **extra):
